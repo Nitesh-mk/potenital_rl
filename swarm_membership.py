@@ -1,0 +1,196 @@
+"""Single swarm join/leave manager with a pluggable decision rule.
+
+Both dashboard tabs and both training paths go through `manage_swarms`. The
+only thing that differs between them is who answers "leave / stay / join":
+
+    force_solo is None   -> heuristic: goal-alignment gates (gamma_stay, gamma_join)
+    force_solo is given  -> RL: the policy's per-agent cooperate/solo bit
+
+Everything else is shared -- arrival release, connectivity, partner selection
+by best goal alignment, and the cooldowns -- so a heuristic-vs-RL comparison
+isolates the decision rule instead of also comparing two different amounts of
+hysteresis.
+
+Partner selection stays alignment-argmax in both modes because a single
+cooperate/solo bit cannot name *which* swarm to join. In RL mode the bit only
+gates whether a join happens at all; geometry and alignment still pick the
+target, and every member of the target must also be cooperating.
+"""
+from __future__ import annotations
+
+import numpy as np
+
+# Shared hysteresis. One set of constants for both decision rules.
+CD_JOIN = 30
+CD_LEAVE = 30
+CD_ARRIVE = 50
+ARRIVE_RADIUS = 10.0
+
+
+def _unit(v):
+    n = float(np.linalg.norm(v))
+    return v / n if n > 1e-9 else np.zeros(2)
+
+
+def manage_swarms(positions, goals, swarm_ids, cooldowns, R_sense,
+                  gamma_join=0.95, gamma_stay=0.70, force_solo=None,
+                  final_goals=None, arrive_radius=ARRIVE_RADIUS,
+                  cd_join=CD_JOIN, cd_leave=CD_LEAVE, cd_arrive=CD_ARRIVE):
+    """Return (new_ids, cooldowns, mean_goals).
+
+    `swarm_ids[i]` is None for solo. `new_ids[i]` is None for solo, otherwise a
+    group label that is stable for groups which did not change membership.
+    `goals` are the personal goals used for alignment -- never a swarm mean
+    route, or every member trivially aligns with its own swarm.
+    """
+    rl = force_solo is not None
+
+    n = len(positions)
+    positions = [np.asarray(p, dtype=float) for p in positions]
+    goals = [np.asarray(g, dtype=float) for g in goals]
+    final_goals = goals if final_goals is None else [
+        np.asarray(g, dtype=float) for g in final_goals]
+    cooldowns = list(cooldowns)
+
+    # Solo robots are labelled with their own index, so a solo robot is just a
+    # group of one and joining it needs no special case.
+    sid = [i if swarm_ids[i] is None else int(swarm_ids[i]) for i in range(n)]
+
+    g = {}
+    for i in range(n):
+        g.setdefault(sid[i], []).append(i)
+    mg = {s: np.mean([goals[m] for m in mem], axis=0) for s, mem in g.items()}
+
+    def detach(i):
+        old = sid[i]
+        g[old] = [m for m in g[old] if m != i]
+        if g[old]:
+            mg[old] = np.mean([goals[m] for m in g[old]], axis=0)
+        sid[i] = i
+        g[i] = [i]
+        mg[i] = goals[i].copy()
+
+    for i in range(n):
+        if cooldowns[i] > 0:
+            cooldowns[i] -= 1
+            continue
+
+        members = g.get(sid[i], [i])
+        in_swarm = len(members) > 1
+
+        # Arrival release: identical in both modes, so the last leg is solo.
+        if in_swarm and float(np.linalg.norm(
+                final_goals[i] - positions[i])) < arrive_radius:
+            detach(i)
+            cooldowns[i] = cd_arrive
+            continue
+
+        g_hat = _unit(goals[i] - positions[i])
+
+        if in_swarm:
+            # Connectivity is physics, not strategy: a robot that drifted out
+            # of range is out of the centralized EKF in both modes.
+            if not any(float(np.linalg.norm(positions[i] - positions[m])) <= R_sense
+                       for m in members if m != i):
+                detach(i)
+                cooldowns[i] = cd_leave
+                continue
+
+            if rl:
+                leave = bool(force_solo[i])
+            else:
+                leave = float(g_hat @ _unit(mg[sid[i]] - positions[i])) < gamma_stay
+
+            if leave:
+                detach(i)
+                cooldowns[i] = cd_leave
+            continue
+
+        # --- Solo: consider joining ---------------------------------------
+        if rl and force_solo[i]:
+            continue
+
+        # Heuristic gates on alignment; RL takes the best-aligned reachable
+        # group whatever the angle, so -2 is "no threshold".
+        best_swarm = None
+        best_align = gamma_join if not rl else -2.0
+        for s, mem in g.items():
+            if s == sid[i] or not mem:
+                continue
+            if not any(float(np.linalg.norm(positions[i] - positions[m])) <= R_sense
+                       for m in mem):
+                continue
+            if rl and any(force_solo[m] for m in mem):
+                continue  # joining needs consent from both sides
+            align = float(g_hat @ _unit(mg[s] - positions[i]))
+            if align > best_align:
+                best_align, best_swarm = align, s
+
+        if best_swarm is not None:
+            g[sid[i]] = [m for m in g.get(sid[i], []) if m != i]
+            sid[i] = best_swarm
+            g[best_swarm].append(i)
+            mg[best_swarm] = np.mean([goals[m] for m in g[best_swarm]], axis=0)
+            cooldowns[i] = cd_join
+
+    # --- Merge established swarms ----------------------------------------
+    # The pass above can only move a *solo* robot, so without this two groups
+    # that are in range and heading the same way stay separate forever: a
+    # field of co-directed robots freezes into several small swarms even with
+    # the gates wide open.
+    while _merge_once(g, mg, sid, positions, goals, cooldowns, R_sense,
+                      gamma_join, force_solo, cd_join):
+        pass
+
+    g = {}
+    for i in range(n):
+        g.setdefault(sid[i], []).append(i)
+    mg = {s: np.mean([goals[m] for m in mem], axis=0) for s, mem in g.items()}
+    new_ids = [None if len(g[sid[i]]) < 2 else int(sid[i]) for i in range(n)]
+    return new_ids, cooldowns, mg
+
+
+def _can_merge(a_mem, b_mem, positions, goals, cooldowns, R_sense,
+               gamma_join, force_solo):
+    both = a_mem + b_mem
+    if any(cooldowns[m] > 0 for m in both):
+        return False
+    if force_solo is not None:
+        if any(force_solo[m] for m in both):
+            return False
+    if not any(float(np.linalg.norm(positions[u] - positions[v])) <= R_sense
+               for u in a_mem for v in b_mem):
+        return False
+    if force_solo is not None:
+        return True
+
+    # Every member must still clear the join bar against the *combined* mean
+    # goal. Checking both sides (rather than one robot, as in the solo join)
+    # is what stops a merge that would immediately shed half its members.
+    combined = np.mean([goals[m] for m in both], axis=0)
+    return all(
+        float(_unit(goals[m] - positions[m]) @ _unit(combined - positions[m]))
+        > gamma_join
+        for m in both)
+
+
+def _merge_once(g, mg, sid, positions, goals, cooldowns, R_sense,
+                gamma_join, force_solo, cd_join):
+    """Fold one mergeable pair of swarms together. True if anything merged."""
+    keys = [s for s, mem in g.items() if len(mem) > 1]
+    for ai in range(len(keys)):
+        for bi in range(ai + 1, len(keys)):
+            a, b = keys[ai], keys[bi]
+            if not _can_merge(g[a], g[b], positions, goals, cooldowns,
+                              R_sense, gamma_join, force_solo):
+                continue
+            for m in g[b]:
+                sid[m] = a
+            g[a] = g[a] + g[b]
+            del g[b]
+            mg.pop(b, None)
+            mg[a] = np.mean([goals[m] for m in g[a]], axis=0)
+            for m in g[a]:
+                cooldowns[m] = cd_join
+            return True
+    return False

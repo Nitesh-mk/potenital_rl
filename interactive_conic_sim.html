@@ -1,0 +1,873 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Conic Arena — Interactive Swarm Sim</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{--bg:#0a0e1a;--bg2:#111827;--card:rgba(17,24,39,.88);--border:rgba(99,102,241,.25);
+--text:#e2e8f0;--muted:#94a3b8;--accent:#6366f1;--danger:#ef4444;--ok:#22c55e;--warn:#f59e0b}
+body{font-family:Inter,sans-serif;background:var(--bg);color:var(--text);height:100vh;overflow:hidden}
+.app{display:grid;grid-template-columns:1fr 360px;grid-template-rows:auto 1fr;height:100vh}
+header{grid-column:1/-1;background:var(--bg2);border-bottom:1px solid var(--border);
+padding:10px 20px;display:flex;align-items:center;justify-content:space-between}
+header h1{font-size:1.05rem;background:linear-gradient(135deg,#6366f1,#a78bfa);
+-webkit-background-clip:text;-webkit-text-fill-color:transparent}
+header .sub{font-size:.72rem;color:var(--muted);margin-left:10px}
+.canvas-wrap{position:relative;overflow:hidden;background:var(--bg)}
+canvas{display:block;width:100%;height:100%;cursor:crosshair}
+.hintbar{position:absolute;bottom:12px;left:12px;display:flex;gap:6px;flex-wrap:wrap}
+.hint{background:var(--card);border:1px solid var(--border);border-radius:8px;
+padding:6px 10px;font-size:.68rem;color:var(--muted)}
+.hint kbd{background:rgba(99,102,241,.15);border:1px solid rgba(99,102,241,.3);
+border-radius:4px;padding:0 5px;color:var(--accent);font-size:.65rem}
+.sidebar{background:var(--bg2);border-left:1px solid var(--border);overflow-y:auto;
+padding:12px;display:flex;flex-direction:column;gap:10px}
+.panel{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:12px}
+.panel-title{font-size:.68rem;font-weight:600;letter-spacing:.08em;text-transform:uppercase;
+color:var(--muted);margin-bottom:8px}
+.btn-row{display:flex;gap:6px;flex-wrap:wrap}
+.btn{flex:1;min-width:64px;padding:7px 10px;border:1px solid var(--border);border-radius:8px;
+background:transparent;color:var(--text);font:500 .74rem Inter;cursor:pointer}
+.btn:hover{border-color:var(--accent);background:rgba(99,102,241,.08)}
+.btn.primary{background:linear-gradient(135deg,#6366f1,#4f46e5);border:none}
+.btn.danger{color:var(--danger);border-color:rgba(239,68,68,.35)}
+.btn.ok{color:var(--ok);border-color:rgba(34,197,94,.35)}
+.slider-group{margin-bottom:8px}
+.slider-label{display:flex;justify-content:space-between;font-size:.7rem;color:var(--muted);margin-bottom:3px}
+.slider-label .v{color:var(--accent);font-weight:600}
+input[type=range]{width:100%;-webkit-appearance:none;height:4px;border-radius:2px;
+background:rgba(99,102,241,.15);outline:none}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:13px;height:13px;
+border-radius:50%;background:var(--accent);cursor:pointer}
+select,input[type=text]{width:100%;background:#0b1220;border:1px solid var(--border);
+color:var(--text);border-radius:8px;padding:7px 10px;font:500 .74rem Inter}
+.stat{font-size:.72rem;color:var(--muted);display:flex;justify-content:space-between;margin:3px 0}
+.stat b{color:var(--text);font-variant-numeric:tabular-nums}
+.seg{display:flex;gap:4px;margin-bottom:8px}
+.seg button{flex:1;padding:7px;border-radius:8px;border:1px solid var(--border);
+background:transparent;color:var(--muted);font:600 .72rem Inter;cursor:pointer}
+.seg button.on{background:rgba(99,102,241,.2);border-color:var(--accent);color:var(--text)}
+.err{color:var(--danger);font-size:.7rem;white-space:pre-wrap;max-height:80px;overflow:auto}
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div style="display:flex;align-items:baseline">
+      <h1>Conic Arena Interactive Sim</h1>
+      <span class="sub">training layout · MAPPO / heuristic · DMC obstacles</span>
+    </div>
+    <div style="font-size:.75rem;color:var(--muted)">t = <b id="tVal" style="color:var(--text)">0</b> s</div>
+  </header>
+
+  <div class="canvas-wrap">
+    <canvas id="cv"></canvas>
+    <div class="hintbar">
+      <div class="hint" id="hintClick"><kbd>Click</kbd> add DMC</div>
+      <div class="hint"><kbd>Right-click</kbd> remove</div>
+      <div class="hint"><kbd>Space</kbd> pause</div>
+      <div class="hint"><kbd>R</kbd> reset</div>
+    </div>
+  </div>
+
+  <div class="sidebar">
+    <div class="panel">
+      <div class="panel-title">Playback</div>
+      <div class="btn-row">
+        <button class="btn primary" id="btnPause" onclick="togglePause()">⏸ Pause</button>
+        <button class="btn" onclick="doReset()">↺ Reset</button>
+      </div>
+      <div class="slider-group" style="margin-top:8px">
+        <div class="slider-label"><span>UI speed</span><span class="v" id="uiSpeedVal">2×</span></div>
+        <input type="range" min="1" max="10" step="1" value="2"
+          oninput="uiSpeed=+this.value; $('uiSpeedVal').textContent=this.value+'×'">
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Cooperation decision</div>
+      <div class="seg">
+        <button id="polH" class="on" onclick="setPolicy('heuristic')">Heuristic</button>
+        <button id="polR" onclick="setPolicy('rl')">RL policy</button>
+      </div>
+      <div id="polNote" style="font-size:.66rem;color:var(--muted);margin:6px 0 8px">
+        Heuristic: γ_join / γ_stay alignment gates decide join &amp; leave.
+      </div>
+      <label class="slider-label"><span>Model path</span></label>
+      <input type="text" id="modelPath" value="./models_ipg_conic_v11/best_actor.pt" />
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Controller</div>
+      <div class="seg">
+        <button id="ctlI" class="on" onclick="setController('interactive_pg')">Interactive PG</button>
+        <button id="ctlC" onclick="setController('cartesian_pg')">Cartesian PG</button>
+        <button id="ctlL" onclick="setController('legacy')">Legacy</button>
+      </div>
+      <div style="font-size:.66rem;color:var(--muted);margin:-2px 0 8px">
+        Interactive PG = the damped interactive_sim law (heading-error goal term,
+        formation fade, smoothstep braking).
+      </div>
+      <div class="slider-group">
+        <div class="slider-label"><span>dt (s)</span><span class="v" id="dtVal">1.0</span></div>
+        <input type="range" min="0.05" max="1" step="0.05" value="1"
+          oninput="P.dt=+this.value;$('dtVal').textContent=(+this.value).toFixed(2);live('dt')">
+      </div>
+      <div class="slider-group">
+        <div class="slider-label"><span>V_cmd (m/s)</span><span class="v" id="vVal">5.0</span></div>
+        <input type="range" min="0.5" max="8" step="0.1" value="5"
+          oninput="P.v_cmd=+this.value;$('vVal').textContent=(+this.value).toFixed(1);live('v_cmd')">
+      </div>
+      <div class="slider-group">
+        <div class="slider-label"><span>R_sense (m)</span><span class="v" id="rsVal">50</span></div>
+        <input type="range" min="10" max="250" step="5" value="50"
+          oninput="P.sense_radius=+this.value;$('rsVal').textContent=this.value;live('sense_radius')">
+      </div>
+      <div class="slider-group">
+        <div class="slider-label"><span>control substeps / step</span><span class="v" id="subVal">10</span></div>
+        <input type="range" min="1" max="20" step="1" value="10"
+          oninput="P.substeps=+this.value;$('subVal').textContent=this.value;live('substeps')">
+      </div>
+      <div style="font-size:.66rem;color:var(--muted)">
+        Substeps re-solve the steering law inside one dt. 1 is bang-bang at dt=1; 10 is smooth.
+      </div>
+      <div class="slider-group" style="margin-top:8px">
+        <div class="slider-label"><span>gyro noise σ_ω (deg/s)</span><span class="v" id="soVal">3.0</span></div>
+        <input type="range" min="0.5" max="20" step="0.5" value="3"
+          oninput="P.sigma_omega_deg=+this.value;$('soVal').textContent=(+this.value).toFixed(1);live('sigma_omega_deg')">
+      </div>
+      <div style="font-size:.66rem;color:var(--muted)">
+        Control heading is filtered (ω + magnetometer). Lower σ_ω trusts ω more and
+        smooths steering; the position EKF is unchanged.
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Potential-game weights</div>
+      <div class="slider-group"><div class="slider-label"><span>w_goal</span><span class="v" id="wgVal">2.5</span></div>
+        <input type="range" min="0" max="10" step="0.1" value="2.5"
+          oninput="P.w_goal=+this.value;$('wgVal').textContent=this.value;live('w_goal')"></div>
+      <div class="slider-group"><div class="slider-label"><span>w_info</span><span class="v" id="wiVal">0.30</span></div>
+        <input type="range" id="wiSl" min="0" max="3" step="0.05" value="0.3"
+          oninput="P.w_info=+this.value;$('wiVal').textContent=(+this.value).toFixed(2);live('w_info')"></div>
+      <div class="slider-group"><div class="slider-label"><span>w_coll</span><span class="v" id="wcVal">1.0</span></div>
+        <input type="range" min="0" max="10" step="0.1" value="1.0"
+          oninput="P.w_coll=+this.value;$('wcVal').textContent=this.value;live('w_coll')"></div>
+      <div class="slider-group"><div class="slider-label"><span>w_threat</span><span class="v" id="wtVal">5.0</span></div>
+        <input type="range" min="0" max="20" step="0.5" value="5"
+          oninput="P.w_threat=+this.value;$('wtVal').textContent=this.value;live('w_threat')"></div>
+      <div class="slider-group"><div class="slider-label"><span>R_threat (BEZ) [m]</span><span class="v" id="rtVal">20</span></div>
+        <input type="range" id="rtSl" min="5" max="250" step="5" value="20"
+          oninput="setRThreat(+this.value)"></div>
+      <div class="slider-group"><div class="slider-label"><span>r_star (spacing)</span><span class="v" id="rstarVal">27</span></div>
+        <input type="range" id="rstarSl" min="2" max="80" step="1" value="27"
+          oninput="P.r_star=+this.value;$('rstarVal').textContent=this.value;live('r_star')"></div>
+      <div class="slider-group"><div class="slider-label"><span>d_min</span><span class="v" id="dminVal">10</span></div>
+        <input type="range" id="dminSl" min="1" max="30" step="0.5" value="10"
+          oninput="P.d_min=+this.value;$('dminVal').textContent=this.value;live('d_min')"></div>
+      <div class="slider-group" id="gjGrp"><div class="slider-label"><span>γ_join</span><span class="v" id="gjVal">0.95</span></div>
+        <input type="range" id="gjSl" min="0.5" max="1" step="0.01" value="0.95"
+          oninput="P.gamma_join=+this.value;$('gjVal').textContent=this.value;live('gamma_join')"></div>
+      <div class="slider-group" id="gsGrp"><div class="slider-label"><span>γ_stay</span><span class="v" id="gsVal">0.70</span></div>
+        <input type="range" id="gsSl" min="0.2" max="1" step="0.01" value="0.70"
+          oninput="P.gamma_stay=+this.value;$('gsVal').textContent=this.value;live('gamma_stay')"></div>
+      <div class="slider-group"><div class="slider-label"><span>η (turn gain)</span><span class="v" id="etaVal">0.50</span></div>
+        <input type="range" id="etaSl" min="0.05" max="3" step="0.05" value="0.5"
+          oninput="P.eta_agile=+this.value;$('etaVal').textContent=(+this.value).toFixed(2);live('eta_agile')"></div>
+      <div class="slider-group"><div class="slider-label"><span>w_max (rad/s)</span><span class="v" id="wmVal">0.44</span></div>
+        <input type="range" id="wmSl" min="0.05" max="2" step="0.01" value="0.44"
+          oninput="P.w_max_agile=+this.value;$('wmVal').textContent=(+this.value).toFixed(2);live('w_max_agile')"></div>
+      <div class="btn-row" style="margin-top:6px">
+        <button class="btn ok" onclick="doReset()">Apply (full reset)</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">DMC obstacles <span id="dmcN" style="color:var(--danger)">(0)</span></div>
+      <div class="btn-row">
+        <button class="btn danger" onclick="clearDMCs()">Clear all</button>
+      </div>
+      <div style="font-size:.68rem;color:var(--muted);margin-top:6px">
+        Click canvas to place. In BEZ mode the dashed red ring = R_threat and the
+        outer faint ring = activation (R_threat+15); under TEZ both are hidden,
+        since the boundary is per robot. Avoidance works with Interactive PG or
+        Cartesian PG.
+      </div>
+
+      <label class="slider-label" style="cursor:pointer;margin-top:10px">
+        <span>TEZ mode (Interactive PG)</span>
+        <input type="checkbox" id="tezChk" onchange="setTEZ(this.checked)">
+      </label>
+      <div id="tezBox" style="display:none">
+        <div class="slider-group"><div class="slider-label"><span>r_safe</span><span class="v" id="rsafeVal">2.0</span></div>
+          <input type="range" min="0" max="20" step="0.5" value="2"
+            oninput="P.r_safe=+this.value;$('rsafeVal').textContent=(+this.value).toFixed(1);draw();live('r_safe')"></div>
+        <div class="slider-group"><div class="slider-label"><span>μ (speed ratio)</span><span class="v" id="muVal">0.50</span></div>
+          <input type="range" min="0.05" max="2" step="0.05" value="0.5"
+            oninput="P.mu=+this.value;$('muVal').textContent=(+this.value).toFixed(2);draw();live('mu')"></div>
+        <div class="slider-group"><div class="slider-label"><span>ε_A (deg)</span><span class="v" id="epsVal">40</span></div>
+          <input type="range" min="0" max="90" step="1" value="40"
+            oninput="P.eps_A_deg=+this.value;$('epsVal').textContent=this.value;draw();live('eps_A_deg')"></div>
+        <div style="font-size:.66rem;color:var(--muted)">
+          TEZ replaces the circular barrier with a heading-dependent capture boundary,
+          drawn per robot in its own color.
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Landmarks <span id="lmN" style="color:var(--accent)">(0)</span></div>
+      <div class="seg">
+        <button id="modeDmc" class="on" onclick="setClickMode('dmc')">Place DMC</button>
+        <button id="modeLm" onclick="setClickMode('landmark')">Edit landmarks</button>
+      </div>
+      <div class="btn-row">
+        <button class="btn ok" onclick="randomizeLandmarks()">⟳ Randomize cone</button>
+        <button class="btn" onclick="applyLandmarks()">Apply + reset</button>
+      </div>
+      <div class="slider-group" style="margin-top:8px">
+        <div class="slider-label"><span>cone spacing (m)</span><span class="v" id="lmSpVal">320</span></div>
+        <input type="range" min="150" max="500" step="10" value="320"
+          oninput="lmSpacing=+this.value;$('lmSpVal').textContent=this.value">
+      </div>
+      <div class="slider-group">
+        <div class="slider-label"><span>cone jitter</span><span class="v" id="lmJitVal">0.30</span></div>
+        <input type="range" min="0" max="0.8" step="0.05" value="0.30"
+          oninput="lmJitter=+this.value;$('lmJitVal').textContent=(+this.value).toFixed(2)">
+      </div>
+      <div style="font-size:.66rem;color:var(--muted);margin-top:4px">
+        Edit mode: click empty = add · drag = move · right-click = remove.
+        Randomize uses the training cone (−520…1020, fan 160→680) + goal-side extras.
+        Apply rebuilds Dijkstra paths.
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Display</div>
+      <label class="slider-label" style="cursor:pointer">
+        <span>1σ cov ellipses (on belief)</span>
+        <input type="checkbox" id="showEll" checked
+          onchange="showEllipses=this.checked">
+      </label>
+      <div style="font-size:.66rem;color:var(--muted);margin-top:4px">
+        Solid = true pose · ring = EKF belief · ellipse = position covariance
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Status</div>
+      <div class="stat"><span>Goals</span><b id="stGoals">0/12</b></div>
+      <div class="stat"><span>Swarms</span><b id="stSwarm">0</b></div>
+      <div class="stat"><span>Mean cov</span><b id="stCov">—</b></div>
+      <div class="stat"><span>Leaves / joins</span><b id="stLJ">0 / 0</b></div>
+      <div class="err" id="errBox"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const API = '';
+
+const P = {
+  dt: 1.0, v_cmd: 5.0, sense_radius: 50,
+  w_goal: 2.5, w_info: 0.3, w_coll: 1.0, w_threat: 5.0, R_threat: 20,
+  r_star: 27, d_min: 10, gamma_join: 0.95, gamma_stay: 0.70, substeps: 10,
+  sigma_omega_deg: 3.0,
+  use_tez: false, r_safe: 2.0, mu: 0.5, eps_A_deg: 40,
+  eta_agile: 0.5, w_max_agile: 0.44,
+  policy: 'heuristic', controller: 'interactive_pg',
+  model: './models_ipg_conic_v11/best_actor.pt',
+  seed: 43, noise_seed: 7,
+};
+
+let layout = null;
+let state = null;
+let threats = [];
+let landmarks = [];   // editable [[x,y], ...]
+let trails = [];
+let paused = false;
+let uiSpeed = 2;
+let busy = false;
+let showEllipses = true;
+let clickMode = 'dmc';  // 'dmc' | 'landmark'
+let lmSpacing = 320;
+let lmJitter = 0.30;
+let dragLm = -1;        // index being dragged, or -1
+let lmDirty = false;    // local edits not yet applied to server
+let justDragged = false;
+let W = 0, H = 0, scale = 1, ox = 0, oy = 0;
+
+const SOLO = '#888888';
+const SWARM_COLS = ['#e41a1c','#377eb8','#4daf4a','#984ea3','#ff7f00','#a65628','#f781bf','#66c2a5'];
+
+const cv = $('cv');
+const ctx = cv.getContext('2d');
+
+function setPolicy(p) {
+  P.policy = p;
+  $('polH').classList.toggle('on', p === 'heuristic');
+  $('polR').classList.toggle('on', p === 'rl');
+  // The thresholds only exist for the heuristic rule; under RL the policy's
+  // cooperate/solo bit replaces them and nothing else changes.
+  const rl = p === 'rl';
+  $('polNote').innerHTML = rl
+    ? 'RL: the policy\u2019s cooperate / solo bit decides join &amp; leave. '
+      + '\u03b3_join / \u03b3_stay are unused; partner choice, arrival release '
+      + 'and cooldowns are identical to Heuristic.'
+    : 'Heuristic: \u03b3_join / \u03b3_stay alignment gates decide join &amp; leave.';
+  ['gjGrp', 'gsGrp'].forEach(id => $(id).style.opacity = rl ? 0.35 : 1);
+  ['gjSl', 'gsSl'].forEach(id => $(id).disabled = rl);
+}
+// Each law has its own natural turn gain / clip, so swap them on switch.
+const CTRL_GAINS = {
+  interactive_pg: {eta_agile: 0.5, w_max_agile: 0.44},
+  cartesian_pg: {eta_agile: 1.0, w_max_agile: 1.0},
+  legacy: {eta_agile: 0.175, w_max_agile: 0.26},
+};
+
+function setController(c) {
+  P.controller = c;
+  $('ctlI').classList.toggle('on', c === 'interactive_pg');
+  $('ctlC').classList.toggle('on', c === 'cartesian_pg');
+  $('ctlL').classList.toggle('on', c === 'legacy');
+  const g = CTRL_GAINS[c];
+  if (g) {
+    P.eta_agile = g.eta_agile;
+    P.w_max_agile = g.w_max_agile;
+    $('etaSl').value = g.eta_agile;
+    $('wmSl').value = g.w_max_agile;
+    $('etaVal').textContent = g.eta_agile.toFixed(2);
+    $('wmVal').textContent = g.w_max_agile.toFixed(2);
+  }
+}
+
+async function api(path, body) {
+  const opt = body === undefined ? {} : {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body),
+  };
+  const r = await fetch(API + path, opt);
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+function worldToScreen(x, y) {
+  return [ox + (x - layout.bounds.xmin) * scale, oy + (layout.bounds.ymax - y) * scale];
+}
+function screenToWorld(sx, sy) {
+  return [
+    layout.bounds.xmin + (sx - ox) / scale,
+    layout.bounds.ymax - (sy - oy) / scale,
+  ];
+}
+
+function resize() {
+  const r = cv.parentElement.getBoundingClientRect();
+  W = cv.width = r.width * devicePixelRatio;
+  H = cv.height = r.height * devicePixelRatio;
+  cv.style.width = r.width + 'px';
+  cv.style.height = r.height + 'px';
+  if (!layout) return;
+  const bw = layout.bounds.xmax - layout.bounds.xmin;
+  const bh = layout.bounds.ymax - layout.bounds.ymin;
+  const pad = 40 * devicePixelRatio;
+  scale = Math.min((W - 2 * pad) / bw, (H - 2 * pad) / bh);
+  ox = (W - bw * scale) / 2;
+  oy = (H - bh * scale) / 2;
+}
+
+function colorFor(a) {
+  if (a.swarm_id == null) return SOLO;
+  return SWARM_COLS[Math.abs(a.swarm_id) % SWARM_COLS.length];
+}
+
+function covEllipse(P) {
+  // P = [pxx, pxy, pyy] → 1σ semi-axes + angle (world, CCW from +x)
+  const pxx = Math.max(P[0], 1e-9), pxy = P[1], pyy = Math.max(P[2], 1e-9);
+  const tr = pxx + pyy, det = pxx * pyy - pxy * pxy;
+  const disc = Math.sqrt(Math.max(tr * tr / 4 - det, 0));
+  const l1 = Math.max(tr / 2 + disc, 1e-9);
+  const l2 = Math.max(tr / 2 - disc, 1e-9);
+  const angle = Math.abs(pxy) < 1e-12
+    ? (pxx >= pyy ? 0 : Math.PI / 2)
+    : Math.atan2(l1 - pxx, pxy);
+  return {a: Math.sqrt(l1), b: Math.sqrt(l2), angle};
+}
+
+function drawEllipse(cx, cy, a, b, angle, color) {
+  const [sx, sy] = worldToScreen(cx, cy);
+  // world y is up; screen y is down — flip angle for canvas
+  ctx.save();
+  ctx.translate(sx, sy);
+  ctx.rotate(-angle);
+  ctx.scale(scale, scale);
+  ctx.beginPath();
+  ctx.ellipse(0, 0, Math.max(a, 0.5), Math.max(b, 0.5), 0, 0, Math.PI * 2);
+  ctx.fillStyle = (color.length === 7 ? color + '18' : color);
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.5 / scale;
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+}
+
+function draw() {
+  if (!layout) return;
+  ctx.clearRect(0, 0, W, H);
+  // grid
+  ctx.strokeStyle = 'rgba(148,163,184,0.08)';
+  ctx.lineWidth = 1;
+  const step = 100;
+  for (let x = Math.ceil(layout.bounds.xmin / step) * step; x < layout.bounds.xmax; x += step) {
+    const [sx] = worldToScreen(x, 0);
+    ctx.beginPath(); ctx.moveTo(sx, 0); ctx.lineTo(sx, H); ctx.stroke();
+  }
+  for (let y = Math.ceil(layout.bounds.ymin / step) * step; y < layout.bounds.ymax; y += step) {
+    const [, sy] = worldToScreen(0, y);
+    ctx.beginPath(); ctx.moveTo(0, sy); ctx.lineTo(W, sy); ctx.stroke();
+  }
+  // landmarks (editable list)
+  for (let i = 0; i < landmarks.length; i++) {
+    const lm = landmarks[i];
+    const [sx, sy] = worldToScreen(lm[0], lm[1]);
+    const sel = (i === dragLm);
+    ctx.fillStyle = sel ? '#38bdf8' : 'rgba(148,163,184,0.85)';
+    ctx.beginPath();
+    ctx.moveTo(sx, sy - (sel ? 7 : 5));
+    ctx.lineTo(sx + (sel ? 6 : 4.5), sy + (sel ? 5 : 3.5));
+    ctx.lineTo(sx - (sel ? 6 : 4.5), sy + (sel ? 5 : 3.5));
+    ctx.closePath(); ctx.fill();
+    if (sel) {
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(sx, sy, 10, 0, Math.PI * 2); ctx.stroke();
+    }
+  }
+  // starts / goals
+  for (const s of layout.starts) {
+    const [sx, sy] = worldToScreen(s[0], s[1]);
+    ctx.fillStyle = 'rgba(34,197,94,0.45)';
+    ctx.beginPath(); ctx.arc(sx, sy, 5, 0, Math.PI * 2); ctx.fill();
+  }
+  for (const g of layout.goals) {
+    const [sx, sy] = worldToScreen(g[0], g[1]);
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath();
+    for (let i = 0; i < 5; i++) {
+      const a = -Math.PI / 2 + i * 2 * Math.PI / 5;
+      const r = i % 2 === 0 ? 7 : 3;
+      const px = sx + Math.cos(a) * r, py = sy + Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath(); ctx.fill();
+  }
+  // threats — BEZ radius + activation margin (controller reacts inside R_threat+15)
+  const SENSE_MARGIN = 15.0;
+  for (const t of threats) {
+    const [sx, sy] = worldToScreen(t[0], t[1]);
+    const rBez = Math.max(P.R_threat * scale, 4);
+    const rAct = Math.max((P.R_threat + SENSE_MARGIN) * scale, rBez + 2);
+
+    // Both rings are circles of radius R_threat, which is only the boundary in
+    // BEZ mode. Under TEZ the controller gates on distance to the
+    // heading-dependent capture boundary, drawn per robot by drawTEZ, so these
+    // would show a keep-out that is not the one being enforced.
+    if (!P.use_tez) {
+      // Outer activation ring (dashed, faint)
+      ctx.strokeStyle = 'rgba(239,68,68,0.25)';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath(); ctx.arc(sx, sy, rAct, 0, Math.PI * 2); ctx.stroke();
+
+      // BEZ / R_threat disk
+      const grad = ctx.createRadialGradient(sx, sy, 0, sx, sy, rBez);
+      grad.addColorStop(0, 'rgba(239,68,68,0.28)');
+      grad.addColorStop(0.75, 'rgba(239,68,68,0.10)');
+      grad.addColorStop(1, 'rgba(239,68,68,0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath(); ctx.arc(sx, sy, rBez, 0, Math.PI * 2); ctx.fill();
+
+      ctx.strokeStyle = 'rgba(239,68,68,0.85)';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([7, 4]);
+      ctx.beginPath(); ctx.arc(sx, sy, rBez, 0, Math.PI * 2); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Marker
+    ctx.fillStyle = '#ef4444';
+    ctx.beginPath();
+    ctx.moveTo(sx, sy - 8); ctx.lineTo(sx + 7, sy + 5); ctx.lineTo(sx - 7, sy + 5);
+    ctx.closePath(); ctx.fill();
+    if (!P.use_tez) {
+      ctx.fillStyle = 'rgba(239,68,68,0.9)';
+      ctx.font = '600 10px Inter';
+      ctx.textAlign = 'center';
+      ctx.fillText(`R=${P.R_threat}`, sx, sy + rBez + 12);
+    }
+  }
+  // trails + agents
+  if (state && state.agents) {
+    state.agents.forEach((a, i) => {
+      if (!trails[i]) trails[i] = [];
+      trails[i].push([a.x, a.y]);
+      if (trails[i].length > 400) trails[i].shift();
+      const c = colorFor(a);
+      ctx.strokeStyle = c + '66';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      trails[i].forEach((p, k) => {
+        const [sx, sy] = worldToScreen(p[0], p[1]);
+        if (k === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+      });
+      ctx.stroke();
+
+      // 1σ covariance ellipse centered on EKF belief
+      if (showEllipses && a.P) {
+        const ell = covEllipse(a.P);
+        const hx = (a.x_hat != null) ? a.x_hat : a.x;
+        const hy = (a.y_hat != null) ? a.y_hat : a.y;
+        drawEllipse(hx, hy, ell.a, ell.b, ell.angle, c + 'aa');
+        const [bx, by] = worldToScreen(hx, hy);
+        ctx.strokeStyle = c;
+        ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.arc(bx, by, 4, 0, Math.PI * 2); ctx.stroke();
+      }
+
+      // TEZ outline per robot (depends on that robot's heading)
+      if (P.use_tez && !a.goal_reached) {
+        for (const t of threats) drawTEZ(t, a.theta, c + '80');
+      }
+
+      const [sx, sy] = worldToScreen(a.x, a.y);
+      ctx.fillStyle = c;
+      ctx.beginPath(); ctx.arc(sx, sy, 6, 0, Math.PI * 2); ctx.fill();
+      const hx = Math.cos(a.theta), hy = -Math.sin(a.theta);
+      ctx.beginPath();
+      ctx.moveTo(sx + hx * 12, sy + hy * 12);
+      ctx.lineTo(sx - hy * 5 - hx * 3, sy + hx * 5 - hy * 3);
+      ctx.lineTo(sx + hy * 5 - hx * 3, sy - hx * 5 - hy * 3);
+      ctx.closePath(); ctx.fill();
+    });
+  }
+}
+
+function updateStatus() {
+  if (!state) return;
+  $('tVal').textContent = (state.t * state.dt).toFixed(1);
+  $('stGoals').textContent = `${state.goals_reached}/${state.n_robots}`;
+  $('stSwarm').textContent = state.n_swarms;
+  $('stCov').textContent = state.mean_cov.toFixed(0);
+  $('stLJ').textContent = `${state.leaves} / ${state.joins}`;
+  $('dmcN').textContent = `(${threats.length})`;
+  $('lmN').textContent = `(${landmarks.length}${lmDirty ? '*' : ''})`;
+}
+
+async function doReset() {
+  $('errBox').textContent = '';
+  P.model = $('modelPath').value;
+  try {
+    busy = true;
+    state = await api('/api/reset', {
+      ...P,
+      threats,
+      landmarks: landmarks.length ? landmarks : undefined,
+      policy: P.policy,
+      controller: P.controller,
+      model: P.model,
+    });
+    if (state.layout) {
+      layout = state.layout;
+      landmarks = state.layout.landmarks.map(p => [...p]);
+      resize();
+    }
+    lmDirty = false;
+    trails = state.agents.map(() => []);
+    updateStatus();
+    draw();
+  } catch (e) {
+    $('errBox').textContent = e.message;
+  } finally {
+    busy = false;
+  }
+}
+
+function setClickMode(m) {
+  clickMode = m;
+  $('modeDmc').classList.toggle('on', m === 'dmc');
+  $('modeLm').classList.toggle('on', m === 'landmark');
+  $('hintClick').innerHTML = m === 'dmc'
+    ? '<kbd>Click</kbd> add DMC'
+    : '<kbd>Click</kbd> add / drag landmark';
+  cv.style.cursor = m === 'landmark' ? 'pointer' : 'crosshair';
+}
+
+function nearestLandmark(wx, wy, maxDist) {
+  let best = -1, bd = 1e18;
+  landmarks.forEach((p, i) => {
+    const d = (p[0] - wx) ** 2 + (p[1] - wy) ** 2;
+    if (d < bd) { bd = d; best = i; }
+  });
+  const hit = Math.sqrt(bd) <= maxDist;
+  return hit ? best : -1;
+}
+
+async function applyLandmarks() {
+  $('errBox').textContent = '';
+  try {
+    busy = true;
+    state = await api('/api/landmarks', {landmarks});
+    if (state.layout) {
+      layout = state.layout;
+      landmarks = state.layout.landmarks.map(p => [...p]);
+      resize();
+    }
+    lmDirty = false;
+    trails = state.agents.map(() => []);
+    updateStatus();
+    draw();
+  } catch (e) {
+    $('errBox').textContent = e.message;
+  } finally {
+    busy = false;
+  }
+}
+
+async function randomizeLandmarks() {
+  $('errBox').textContent = '';
+  try {
+    busy = true;
+    state = await api('/api/randomize_landmarks', {
+      spacing: lmSpacing,
+      jitter_ratio: lmJitter,
+      extras: true,
+    });
+    if (state.layout) {
+      layout = state.layout;
+      landmarks = state.layout.landmarks.map(p => [...p]);
+      resize();
+    }
+    lmDirty = false;
+    trails = state.agents.map(() => []);
+    updateStatus();
+    draw();
+  } catch (e) {
+    $('errBox').textContent = e.message;
+  } finally {
+    busy = false;
+  }
+}
+
+async function live(key) {
+  try {
+    await api('/api/params', {[key]: P[key]});
+  } catch (e) {
+    $('errBox').textContent = e.message;
+  }
+}
+
+function setTEZ(on) {
+  P.use_tez = on;
+  $('tezBox').style.display = on ? 'block' : 'none';
+  draw();
+  live('use_tez');
+}
+
+// TEZ boundary radius at relative bearing xi (same math as the server)
+function tezRho(xi) {
+  const R = P.R_threat, r = P.r_safe;
+  const a_turn = P.v_cmd / Math.max(P.w_max_agile, 1e-6);
+  const epsA = P.eps_A_deg * Math.PI / 180, mu = P.mu;
+  const signXi = xi >= 0 ? 1 : -1;
+  const Dx = a_turn * Math.sin(epsA) + (mu * R - a_turn * epsA) * Math.cos(epsA);
+  const Dy = a_turn * (1 - Math.cos(epsA)) + signXi * (mu * R - a_turn * epsA) * Math.sin(epsA);
+  const muHat = Math.hypot(Dx, Dy) / Math.max(R, 1e-9);
+  const epsHat = Math.atan2(Dy, Dx);
+  const absXi = Math.abs(xi);
+  const t1 = Math.cos(absXi + epsHat);
+  const v2 = Math.pow((R + r) / Math.max(muHat * R, 1e-9), 2)
+           - Math.pow(Math.sin(absXi + epsHat), 2);
+  return muHat * R * (t1 + (v2 > 0 ? Math.sqrt(v2) : 0));
+}
+
+function drawTEZ(T, theta, color) {
+  const N = 60;
+  ctx.beginPath();
+  for (let i = 0; i <= N; i++) {
+    const xi = -Math.PI + (2 * Math.PI * i) / N;
+    const rho = tezRho(xi);
+    const phi = theta - xi - Math.PI;
+    const [sx, sy] = worldToScreen(T[0] + rho * Math.cos(phi), T[1] + rho * Math.sin(phi));
+    if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+  }
+  ctx.closePath();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1;
+  ctx.setLineDash([3, 3]);
+  ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function setRThreat(v) {
+  P.R_threat = v;
+  $('rtVal').textContent = String(v);
+  draw();  // redraw ring immediately (don't wait for server)
+  live('R_threat');
+  // Rebuild server-side threat hulls with the new radius
+  if (threats.length) syncThreats();
+}
+
+async function syncThreats() {
+  try {
+    state = await api('/api/threats', {threats});
+    updateStatus();
+  } catch (e) {
+    $('errBox').textContent = e.message;
+  }
+}
+
+function clearDMCs() {
+  threats = [];
+  syncThreats();
+  draw();
+}
+
+function togglePause() {
+  paused = !paused;
+  $('btnPause').textContent = paused ? '▶ Play' : '⏸ Pause';
+}
+
+cv.addEventListener('mousedown', e => {
+  if (!layout || e.button !== 0) return;
+  const rect = cv.getBoundingClientRect();
+  const sx = (e.clientX - rect.left) * devicePixelRatio;
+  const sy = (e.clientY - rect.top) * devicePixelRatio;
+  const [wx, wy] = screenToWorld(sx, sy);
+  if (clickMode === 'landmark') {
+    const hit = nearestLandmark(wx, wy, 25 / scale);
+    if (hit >= 0) {
+      dragLm = hit;
+      draw();
+      e.preventDefault();
+    }
+  }
+});
+cv.addEventListener('mousemove', e => {
+  if (dragLm < 0 || !layout) return;
+  const rect = cv.getBoundingClientRect();
+  const sx = (e.clientX - rect.left) * devicePixelRatio;
+  const sy = (e.clientY - rect.top) * devicePixelRatio;
+  const [wx, wy] = screenToWorld(sx, sy);
+  landmarks[dragLm] = [wx, wy];
+  lmDirty = true;
+  updateStatus();
+  draw();
+});
+cv.addEventListener('mouseup', e => {
+  if (dragLm < 0) return;
+  justDragged = true;
+  dragLm = -1;
+  draw();
+});
+cv.addEventListener('mouseleave', () => {
+  if (dragLm >= 0) { justDragged = true; dragLm = -1; draw(); }
+});
+
+cv.addEventListener('click', e => {
+  if (!layout) return;
+  if (justDragged) { justDragged = false; return; }
+  const rect = cv.getBoundingClientRect();
+  const sx = (e.clientX - rect.left) * devicePixelRatio;
+  const sy = (e.clientY - rect.top) * devicePixelRatio;
+  const [wx, wy] = screenToWorld(sx, sy);
+  if (clickMode === 'dmc') {
+    threats.push([wx, wy]);
+    syncThreats();
+    draw();
+    return;
+  }
+  // landmark mode: add if not near an existing one
+  if (nearestLandmark(wx, wy, 25 / scale) < 0) {
+    landmarks.push([wx, wy]);
+    lmDirty = true;
+    updateStatus();
+    draw();
+  }
+});
+cv.addEventListener('contextmenu', e => {
+  e.preventDefault();
+  if (!layout) return;
+  const rect = cv.getBoundingClientRect();
+  const sx = (e.clientX - rect.left) * devicePixelRatio;
+  const sy = (e.clientY - rect.top) * devicePixelRatio;
+  const [wx, wy] = screenToWorld(sx, sy);
+  if (clickMode === 'landmark') {
+    const hit = nearestLandmark(wx, wy, 30 / scale);
+    if (hit >= 0) {
+      landmarks.splice(hit, 1);
+      lmDirty = true;
+      updateStatus();
+      draw();
+    }
+    return;
+  }
+  if (!threats.length) return;
+  let best = -1, bd = 1e18;
+  threats.forEach((t, i) => {
+    const d = (t[0] - wx) ** 2 + (t[1] - wy) ** 2;
+    if (d < bd) { bd = d; best = i; }
+  });
+  if (best >= 0 && Math.sqrt(bd) < P.R_threat * 1.2) {
+    threats.splice(best, 1);
+    syncThreats();
+    draw();
+  }
+});
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); togglePause(); }
+  if (e.key === 'r' || e.key === 'R') doReset();
+});
+
+async function tick() {
+  if (!paused && !busy && state) {
+    try {
+      busy = true;
+      state = await api('/api/step', {n_steps: uiSpeed});
+      if (state.threats) threats = state.threats;
+      updateStatus();
+    } catch (e) {
+      $('errBox').textContent = e.message;
+      paused = true;
+      $('btnPause').textContent = '▶ Play';
+    } finally {
+      busy = false;
+    }
+  }
+  draw();
+  requestAnimationFrame(tick);
+}
+
+async function boot() {
+  resize();
+  window.addEventListener('resize', () => { resize(); draw(); });
+  try {
+    layout = await api('/api/layout');
+    landmarks = (layout.landmarks || []).map(p => [...p]);
+    resize();
+    await doReset();
+    requestAnimationFrame(tick);
+  } catch (e) {
+    $('errBox').textContent =
+      'Cannot reach server. Start with:\n  python conic_sim_server.py\n\n' + e.message;
+  }
+}
+boot();
+</script>
+</body>
+</html>

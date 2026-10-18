@@ -1,0 +1,1906 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Interactive Swarm Navigation — Potential Game with DMC</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        *,
+        *::before,
+        *::after {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        :root {
+            --bg-primary: #0a0e1a;
+            --bg-secondary: #111827;
+            --bg-card: rgba(17, 24, 39, 0.85);
+            --border: rgba(99, 102, 241, 0.25);
+            --text-primary: #e2e8f0;
+            --text-secondary: #94a3b8;
+            --accent: #6366f1;
+            --accent-glow: rgba(99, 102, 241, 0.4);
+            --danger: #ef4444;
+            --danger-glow: rgba(239, 68, 68, 0.3);
+            --success: #22c55e;
+            --warning: #f59e0b;
+        }
+
+        body {
+            font-family: 'Inter', sans-serif;
+            background: var(--bg-primary);
+            color: var(--text-primary);
+            min-height: 100vh;
+            overflow: hidden;
+        }
+
+        .app-container {
+            display: grid;
+            grid-template-columns: 1fr 340px;
+            grid-template-rows: auto 1fr;
+            height: 100vh;
+            gap: 0;
+        }
+
+        /* Header */
+        header {
+            grid-column: 1 / -1;
+            background: var(--bg-secondary);
+            border-bottom: 1px solid var(--border);
+            padding: 12px 24px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+
+        header h1 {
+            font-size: 1.1rem;
+            font-weight: 700;
+            background: linear-gradient(135deg, #6366f1, #a78bfa);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            letter-spacing: -0.02em;
+        }
+
+        header .subtitle {
+            font-size: 0.75rem;
+            color: var(--text-secondary);
+            margin-left: 12px;
+        }
+
+        .header-status {
+            display: flex;
+            align-items: center;
+            gap: 16px;
+            font-size: 0.8rem;
+            color: var(--text-secondary);
+        }
+
+        .status-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--success);
+            box-shadow: 0 0 8px rgba(34, 197, 94, 0.6);
+            animation: pulse-dot 2s ease-in-out infinite;
+        }
+
+        .status-dot.paused {
+            background: var(--warning);
+            box-shadow: 0 0 8px rgba(245, 158, 11, 0.6);
+            animation: none;
+        }
+
+        @keyframes pulse-dot {
+
+            0%,
+            100% {
+                opacity: 1;
+            }
+
+            50% {
+                opacity: 0.4;
+            }
+        }
+
+        /* Canvas Area */
+        .canvas-container {
+            position: relative;
+            background: var(--bg-primary);
+            overflow: hidden;
+        }
+
+        canvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+            cursor: crosshair;
+        }
+
+        .canvas-overlay {
+            position: absolute;
+            bottom: 16px;
+            left: 16px;
+            display: flex;
+            gap: 8px;
+            pointer-events: none;
+        }
+
+        .canvas-overlay .hint {
+            pointer-events: auto;
+            background: var(--bg-card);
+            backdrop-filter: blur(12px);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 8px 14px;
+            font-size: 0.72rem;
+            color: var(--text-secondary);
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            transition: all 0.2s;
+        }
+
+        .canvas-overlay .hint:hover {
+            border-color: var(--accent);
+            color: var(--text-primary);
+        }
+
+        .hint kbd {
+            background: rgba(99, 102, 241, 0.15);
+            border: 1px solid rgba(99, 102, 241, 0.3);
+            border-radius: 4px;
+            padding: 1px 6px;
+            font-family: 'Inter', monospace;
+            font-size: 0.68rem;
+            color: var(--accent);
+        }
+
+        /* Mode indicator floating on canvas */
+        .mode-indicator {
+            position: absolute;
+            top: 16px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: var(--bg-card);
+            backdrop-filter: blur(12px);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 8px 20px;
+            font-size: 0.78rem;
+            font-weight: 600;
+            color: var(--text-primary);
+            transition: all 0.3s;
+            pointer-events: none;
+            opacity: 0;
+        }
+
+        .mode-indicator.visible {
+            opacity: 1;
+        }
+
+        .mode-indicator.add-mode {
+            border-color: var(--danger);
+            color: var(--danger);
+            box-shadow: 0 0 20px var(--danger-glow);
+        }
+
+        .mode-indicator.remove-mode {
+            border-color: var(--success);
+            color: var(--success);
+            box-shadow: 0 0 20px rgba(34, 197, 94, 0.3);
+        }
+
+        .mode-indicator.drag-mode {
+            border-color: var(--accent);
+            color: var(--accent);
+            box-shadow: 0 0 20px var(--accent-glow);
+        }
+
+        /* Sidebar */
+        .sidebar {
+            background: var(--bg-secondary);
+            border-left: 1px solid var(--border);
+            overflow-y: auto;
+            padding: 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 14px;
+        }
+
+        .panel {
+            background: var(--bg-card);
+            backdrop-filter: blur(12px);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 14px;
+        }
+
+        .panel-title {
+            font-size: 0.72rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+            color: var(--text-secondary);
+            margin-bottom: 10px;
+        }
+
+        /* Controls */
+        .btn-row {
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+
+        .btn {
+            flex: 1;
+            min-width: 70px;
+            padding: 8px 12px;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            background: transparent;
+            color: var(--text-primary);
+            font-family: 'Inter', sans-serif;
+            font-size: 0.76rem;
+            font-weight: 500;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+
+        .btn:hover {
+            border-color: var(--accent);
+            background: rgba(99, 102, 241, 0.08);
+        }
+
+        .btn.primary {
+            background: linear-gradient(135deg, #6366f1, #4f46e5);
+            border-color: transparent;
+        }
+
+        .btn.primary:hover {
+            box-shadow: 0 0 16px var(--accent-glow);
+        }
+
+        .btn.danger {
+            border-color: rgba(239, 68, 68, 0.3);
+            color: var(--danger);
+        }
+
+        .btn.danger:hover {
+            background: rgba(239, 68, 68, 0.1);
+            border-color: var(--danger);
+        }
+
+        .btn.success {
+            border-color: rgba(34, 197, 94, 0.3);
+            color: var(--success);
+        }
+
+        .btn.success:hover {
+            background: rgba(34, 197, 94, 0.1);
+            border-color: var(--success);
+        }
+
+        /* Sliders */
+        .slider-group {
+            margin-bottom: 10px;
+        }
+
+        .slider-group:last-child {
+            margin-bottom: 0;
+        }
+
+        .slider-label {
+            display: flex;
+            justify-content: space-between;
+            font-size: 0.73rem;
+            color: var(--text-secondary);
+            margin-bottom: 5px;
+        }
+
+        .slider-label .value {
+            color: var(--accent);
+            font-weight: 600;
+            font-variant-numeric: tabular-nums;
+        }
+
+        input[type="range"] {
+            width: 100%;
+            -webkit-appearance: none;
+            height: 4px;
+            border-radius: 2px;
+            background: rgba(99, 102, 241, 0.15);
+            outline: none;
+        }
+
+        input[type="range"]::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            width: 14px;
+            height: 14px;
+            border-radius: 50%;
+            background: var(--accent);
+            cursor: pointer;
+            box-shadow: 0 0 8px var(--accent-glow);
+        }
+
+        /* DMC List */
+        .toggle-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            font-size: 0.73rem;
+            color: var(--text-secondary);
+            margin-bottom: 10px;
+            cursor: pointer;
+        }
+
+        .toggle-row input {
+            cursor: pointer;
+        }
+
+        .dmc-list {
+            max-height: 140px;
+            overflow-y: auto;
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+        }
+
+        .dmc-item {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            background: rgba(239, 68, 68, 0.06);
+            border: 1px solid rgba(239, 68, 68, 0.15);
+            border-radius: 8px;
+            padding: 7px 10px;
+            font-size: 0.73rem;
+            transition: all 0.2s;
+        }
+
+        .dmc-item:hover {
+            border-color: var(--danger);
+        }
+
+        .dmc-item .dmc-coords {
+            color: var(--text-secondary);
+            font-variant-numeric: tabular-nums;
+        }
+
+        .dmc-item .dmc-remove {
+            background: none;
+            border: none;
+            color: rgba(239, 68, 68, 0.5);
+            cursor: pointer;
+            font-size: 1rem;
+            line-height: 1;
+            transition: color 0.2s;
+        }
+
+        .dmc-item .dmc-remove:hover {
+            color: var(--danger);
+        }
+
+        .empty-state {
+            text-align: center;
+            padding: 16px 10px;
+            color: var(--text-secondary);
+            font-size: 0.73rem;
+            opacity: 0.6;
+        }
+
+        /* Robot Config Panel */
+        .stepper {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 10px;
+            margin-bottom: 12px;
+        }
+
+        .stepper button {
+            width: 30px;
+            height: 30px;
+            border-radius: 8px;
+            border: 1px solid var(--border);
+            background: transparent;
+            color: var(--text-primary);
+            font-size: 1.1rem;
+            font-weight: 600;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transition: all 0.2s;
+        }
+
+        .stepper button:hover {
+            border-color: var(--accent);
+            background: rgba(99, 102, 241, 0.1);
+        }
+
+        .stepper .count {
+            font-size: 1.2rem;
+            font-weight: 700;
+            color: var(--accent);
+            min-width: 28px;
+            text-align: center;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .robot-config-list {
+            max-height: 240px;
+            overflow-y: auto;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            margin-bottom: 10px;
+        }
+
+        .robot-config-row {
+            background: rgba(99, 102, 241, 0.04);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 8px 10px;
+            transition: border-color 0.2s;
+        }
+
+        .robot-config-row:hover {
+            border-color: rgba(99, 102, 241, 0.4);
+        }
+
+        .robot-config-header {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 0.73rem;
+            font-weight: 600;
+            margin-bottom: 6px;
+        }
+
+        .robot-config-fields {
+            display: grid;
+            grid-template-columns: auto 1fr 1fr auto 1fr 1fr;
+            gap: 4px;
+            align-items: center;
+            font-size: 0.7rem;
+            color: var(--text-secondary);
+        }
+
+        .coord-label {
+            font-weight: 600;
+            font-size: 0.68rem;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+        }
+
+        .coord-label.start-label {
+            color: var(--success);
+        }
+
+        .coord-label.goal-label {
+            color: var(--warning);
+        }
+
+        .coord-input {
+            width: 100%;
+            padding: 4px 4px;
+            background: rgba(99, 102, 241, 0.06);
+            border: 1px solid rgba(99, 102, 241, 0.15);
+            border-radius: 4px;
+            color: var(--text-primary);
+            font-family: 'Inter', sans-serif;
+            font-size: 0.7rem;
+            font-variant-numeric: tabular-nums;
+            text-align: center;
+            outline: none;
+            transition: border-color 0.2s;
+        }
+
+        .coord-input:focus {
+            border-color: var(--accent);
+            background: rgba(99, 102, 241, 0.1);
+        }
+
+        .agent-dot {
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            display: inline-block;
+            flex-shrink: 0;
+        }
+
+        /* Agent Status Cards */
+        .agent-cards {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 6px;
+        }
+
+        .agent-card {
+            background: rgba(99, 102, 241, 0.04);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 8px;
+            font-size: 0.68rem;
+            transition: border-color 0.3s;
+        }
+
+        .agent-card .agent-header {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            margin-bottom: 4px;
+            font-weight: 600;
+            font-size: 0.72rem;
+        }
+
+        .agent-card .agent-info-line {
+            color: var(--text-secondary);
+            line-height: 1.55;
+        }
+
+        /* Scrollbar */
+        .sidebar::-webkit-scrollbar,
+        .dmc-list::-webkit-scrollbar,
+        .robot-config-list::-webkit-scrollbar {
+            width: 4px;
+        }
+
+        .sidebar::-webkit-scrollbar-track,
+        .dmc-list::-webkit-scrollbar-track,
+        .robot-config-list::-webkit-scrollbar-track {
+            background: transparent;
+        }
+
+        .sidebar::-webkit-scrollbar-thumb,
+        .dmc-list::-webkit-scrollbar-thumb,
+        .robot-config-list::-webkit-scrollbar-thumb {
+            background: rgba(99, 102, 241, 0.2);
+            border-radius: 2px;
+        }
+
+        .time-display {
+            font-variant-numeric: tabular-nums;
+            font-size: 0.85rem;
+            font-weight: 600;
+            color: var(--text-primary);
+            text-align: center;
+            padding: 4px 0;
+        }
+
+        .time-display span {
+            color: var(--accent);
+        }
+
+        .drag-hint {
+            font-size: 0.68rem;
+            color: var(--text-secondary);
+            text-align: center;
+            opacity: 0.7;
+            margin-top: 2px;
+        }
+    </style>
+</head>
+
+<body>
+    <div class="app-container">
+        <header>
+            <div style="display:flex;align-items:baseline;">
+                <h1>Potential Game Swarm + DMC</h1>
+                <span class="subtitle">Interactive Simulation</span>
+            </div>
+            <div class="header-status">
+                <div class="status-dot" id="statusDot"></div>
+                <span id="statusText">Running</span>
+            </div>
+        </header>
+
+        <div class="canvas-container">
+            <canvas id="simCanvas"></canvas>
+            <div class="mode-indicator" id="modeIndicator"></div>
+            <div class="canvas-overlay">
+                <div class="hint"><kbd>Click</kbd> Add DMC</div>
+                <div class="hint"><kbd>Right-click</kbd> Remove DMC</div>
+                <div class="hint"><kbd>Drag</kbd> Move Start / Goal</div>
+                <div class="hint"><kbd>Space</kbd> Pause</div>
+            </div>
+        </div>
+
+        <div class="sidebar">
+            <!-- Playback -->
+            <div class="panel">
+                <div class="panel-title">Playback</div>
+                <div class="time-display">t = <span id="timeVal">0.0</span> s</div>
+                <div class="btn-row" style="margin-top:6px;">
+                    <button class="btn primary" id="btnPlayPause" onclick="togglePause()">⏸ Pause</button>
+                    <button class="btn danger" id="btnReset" onclick="resetSim()">↺ Reset</button>
+                </div>
+                <div class="slider-group" style="margin-top:10px;">
+                    <div class="slider-label"><span>Sim Speed</span><span class="value" id="speedVal">1.0×</span></div>
+                    <input type="range" id="speedSlider" min="0.25" max="5" step="0.25" value="1"
+                        oninput="updateSpeed(this.value)">
+                </div>
+            </div>
+
+            <!-- Robot Configuration -->
+            <div class="panel">
+                <div class="panel-title">Robot Configuration</div>
+                <div class="stepper">
+                    <button onclick="changeRobotCount(-1)">−</button>
+                    <span class="count" id="robotCountDisplay">4</span>
+                    <button onclick="changeRobotCount(1)">+</button>
+                </div>
+                <div class="robot-config-list" id="robotConfigList"></div>
+                <div class="drag-hint">Drag ○ Start or ✕ Goal markers on the canvas</div>
+                <div class="btn-row" style="margin-top:8px;">
+                    <button class="btn success" onclick="applyConfig()">✓ Apply &amp; Restart</button>
+                </div>
+            </div>
+
+            <!-- DMC Threats -->
+            <div class="panel">
+                <div class="panel-title">DMC Threats <span id="dmcCount" style="color:var(--danger);">(0)</span></div>
+
+                <label class="toggle-row">
+                    <span>Use TEZ (Dubins) instead of BEZ</span>
+                    <input type="checkbox" id="tezToggle"
+                        onchange="params.useTEZ=this.checked; if(this.checked){params.useConvexHull=false; document.getElementById('convexifyToggle').checked=false;} updateThreatHulls();">
+                </label>
+                <label class="toggle-row">
+                    <span>Convexify Intersecting Regions</span>
+                    <input type="checkbox" id="convexifyToggle"
+                        onchange="if(params.useTEZ){this.checked=false; alert('Convexify is disabled when using TEZ.');} else {params.useConvexHull=this.checked; updateThreatHulls();}">
+                </label>
+
+                <div class="dmc-list" id="dmcList">
+                    <div class="empty-state">Click on the canvas to place DMC threats</div>
+                </div>
+                <div class="btn-row" style="margin-top:8px;">
+                    <button class="btn danger" onclick="clearAllDMCs()">Clear All</button>
+                </div>
+            </div>
+
+            <!-- Parameters -->
+            <div class="panel">
+                <div class="panel-title">Potential Game Weights</div>
+                <div class="slider-group">
+                    <div class="slider-label"><span>w_goal</span><span class="value" id="wGoalVal">2.5</span></div>
+                    <input type="range" id="wGoalSlider" min="0" max="10" step="0.1" value="2.5"
+                        oninput="params.w_goal=+this.value;document.getElementById('wGoalVal').textContent=this.value">
+                </div>
+                <div class="slider-group">
+                    <div class="slider-label"><span>w_info</span><span class="value" id="wInfoVal">1.5</span></div>
+                    <input type="range" id="wInfoSlider" min="0" max="10" step="0.1" value="1.5"
+                        oninput="params.w_info=+this.value;document.getElementById('wInfoVal').textContent=this.value">
+                </div>
+                <div class="slider-group">
+                    <div class="slider-label"><span>w_coll</span><span class="value" id="wCollVal">1.0</span></div>
+                    <input type="range" id="wCollSlider" min="0" max="10" step="0.1" value="1.0"
+                        oninput="params.w_coll=+this.value;document.getElementById('wCollVal').textContent=this.value">
+                </div>
+                <div class="slider-group">
+                    <div class="slider-label"><span>w_threat (DMC)</span><span class="value" id="wThreatVal">5.0</span>
+                    </div>
+                    <input type="range" id="wThreatSlider" min="0" max="20" step="0.5" value="5.0"
+                        oninput="params.w_threat=+this.value;document.getElementById('wThreatVal').textContent=this.value">
+                </div>
+                <div class="slider-group">
+                    <div class="slider-label"><span>R_threat (BEZ)</span><span class="value" id="rThreatVal">20.0</span>
+                    </div>
+                    <input type="range" id="rThreatSlider" min="5" max="50" step="1" value="20"
+                        oninput="params.R_threat=+this.value;document.getElementById('rThreatVal').textContent=this.value;updateThreatHulls();">
+                </div>
+            </div>
+
+            <!-- Agent Status -->
+            <div class="panel">
+                <div class="panel-title">Agent Status</div>
+                <div class="agent-cards" id="agentCards"></div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // ===========================
+        // Simulation Parameters
+        // ===========================
+        const params = {
+            V_cmd: 1.2,
+            w_max: 25 * Math.PI / 180,
+            dt: 0.1,
+            w_goal: 2.5,
+            w_info: 1.5,
+            w_coll: 1.0,
+            w_threat: 5.0,
+            eta: 0.5,
+            r_star: 8.0,
+            d_min: 3.0,
+            R_threat: 20.0,
+            gamma_join: 0.95,
+            gamma_stay: 0.70,
+            R_sense: 15.0,
+            useConvexHull: false,
+            useTEZ: false,
+            r_safe: 2.0,
+            mu: 0.5,
+            eps_A: 40 * Math.PI / 180
+        };
+
+        // ===========================
+        // Colors (supports up to 8 robots)
+        // ===========================
+        const AGENT_COLORS = [
+            { main: '#6366f1', trail: 'rgba(99,102,241,0.3)' },
+            { main: '#f59e0b', trail: 'rgba(245,158,11,0.3)' },
+            { main: '#22c55e', trail: 'rgba(34,197,94,0.3)' },
+            { main: '#ec4899', trail: 'rgba(236,72,153,0.3)' },
+            { main: '#06b6d4', trail: 'rgba(6,182,212,0.3)' },
+            { main: '#f97316', trail: 'rgba(249,115,22,0.3)' },
+            { main: '#a855f7', trail: 'rgba(168,85,247,0.3)' },
+            { main: '#14b8a6', trail: 'rgba(20,184,166,0.3)' },
+        ];
+
+        const SWARM_COLORS = ['#6366f1', '#f59e0b', '#22c55e', '#ec4899', '#06b6d4', '#f97316', '#a855f7', '#14b8a6'];
+
+        // ===========================
+        // Agent Class
+        // ===========================
+        class Agent {
+            constructor(startPos, waypoints, id) {
+                this.id = id;
+                this.pos = [...startPos];
+                this.waypoints = waypoints.map(wp => [...wp]);
+                this.goalIdx = 0;
+                this.individualGoal = [...this.waypoints[0]];
+                this.swarmId = id;
+                this.cooldown = 0;
+                this.reachedGoal = false;
+
+                const dx = this.individualGoal[0] - this.pos[0];
+                const dy = this.individualGoal[1] - this.pos[1];
+                this.theta = Math.atan2(dy, dx);
+
+                this.path = [[...this.pos]];
+                this.swarmHistory = [this.swarmId];
+            }
+
+            updateWaypoint() {
+                if (this.reachedGoal) return;
+                const dx = this.individualGoal[0] - this.pos[0];
+                const dy = this.individualGoal[1] - this.pos[1];
+                const dist = Math.sqrt(dx * dx + dy * dy);
+                if (dist < 5.0 && this.goalIdx < this.waypoints.length - 1) {
+                    this.goalIdx++;
+                    this.individualGoal = [...this.waypoints[this.goalIdx]];
+                }
+            }
+
+            computeGradientAscent(neighbors, threatHulls, swarmMeanGoal) {
+                const theta = this.theta;
+                const cosT = Math.cos(theta);
+                const sinT = Math.sin(theta);
+
+                // Predicted position: p_i + [cos(theta), sin(theta)]
+                const px_pred = this.pos[0] + cosT;
+                const py_pred = this.pos[1] + sinT;
+
+                // Always use robot's own individual goal
+                let gx = this.individualGoal[0] - this.pos[0];
+                let gy = this.individualGoal[1] - this.pos[1];
+                const gNorm = Math.sqrt(gx * gx + gy * gy);
+                if (gNorm > 0.1) { gx /= gNorm; gy /= gNorm; }
+                else { gx = 0; gy = 0; }
+
+                // ── Goal term ──
+                // Proportional angle error to avoid unstable equilibrium at 180°
+                let angle_to_goal = Math.atan2(gy, gx);
+                let angle_error = angle_to_goal - this.theta;
+                while (angle_error > Math.PI) angle_error -= 2 * Math.PI;
+                while (angle_error < -Math.PI) angle_error += 2 * Math.PI;
+                
+                let dPhi = params.w_goal * angle_error;
+
+                // ── Info and Collision terms ──
+                // Fade out formation terms as robot approaches its own goal
+                // to prevent oscillation when goals are closer than r_star
+                const fw = this.waypoints[this.waypoints.length - 1];
+                const distToGoal = Math.sqrt((fw[0] - this.pos[0])**2 + (fw[1] - this.pos[1])**2);
+                const fadeStart = params.r_star * 2.5;  // start fading at 2.5× r_star
+                const infoFade = Math.min(1.0, Math.max(0.0, (distToGoal - params.r_star) / (fadeStart - params.r_star)));
+
+                for (const nb of neighbors) {
+                    if (nb.id === this.id || nb.reachedGoal || nb.swarmId !== this.swarmId) continue;
+
+                    const delta_x = px_pred - nb.pos[0];
+                    const delta_y = py_pred - nb.pos[1];
+                    const d_pred = Math.sqrt(delta_x * delta_x + delta_y * delta_y);
+
+                    if (d_pred < 1e-6 || d_pred > params.R_sense) continue;
+
+                    const dd_dtheta = (1.0 / d_pred) * (-delta_x * sinT + delta_y * cosT);
+
+                    // Info term: maintain r_star spacing (fades near goal)
+                    dPhi += -params.w_info * 2.0 * (d_pred - params.r_star) * dd_dtheta * infoFade;
+
+                    // Collision term: repel when too close (always active)
+                    if (d_pred < params.d_min) {
+                        dPhi += params.w_coll * 2.0 * (params.d_min - d_pred) * dd_dtheta;
+                    }
+                }
+
+                // ── Threat term (barrier potential + vortex) ──
+                const sense_margin = 15.0;
+                
+                if (!params.useTEZ) {
+                    for (const hull of threatHulls) {
+                        let closestPt = null;
+                        let minDist2 = Infinity;
+                        let isInside = false;
+
+                        if (hull.length === 1) {
+                            closestPt = hull[0];
+                            minDist2 = (px_pred - closestPt[0]) ** 2 + (py_pred - closestPt[1]) ** 2;
+                        } else if (hull.length === 2) {
+                            let res = distToSegmentSquared([px_pred, py_pred], hull[0], hull[1]);
+                            closestPt = res.closest;
+                            minDist2 = res.dist2;
+                        } else {
+                            isInside = isPointInConvexPolygon([px_pred, py_pred], hull);
+                            for (let i = 0; i < hull.length; i++) {
+                                let res = distToSegmentSquared([px_pred, py_pred], hull[i], hull[(i + 1) % hull.length]);
+                                if (res.dist2 < minDist2) {
+                                    minDist2 = res.dist2;
+                                    closestPt = res.closest;
+                                }
+                            }
+                        }
+
+                        let rawDist = Math.sqrt(minDist2);
+                        if (isInside) rawDist = -rawDist;
+                        let dist_to_boundary = rawDist - params.R_threat;
+
+                        if (dist_to_boundary < sense_margin) {
+                            // Escape normal (points toward safety in all cases)
+                            let dx_t = px_pred - closestPt[0];
+                            let dy_t = py_pred - closestPt[1];
+                            let len_t = Math.sqrt(dx_t * dx_t + dy_t * dy_t);
+                            let ex, ey;
+                            if (len_t > 1e-6) {
+                                ex = dx_t / len_t;
+                                ey = dy_t / len_t;
+                                if (isInside) { ex = -ex; ey = -ey; }
+                            } else {
+                                ex = -cosT; ey = -sinT;
+                            }
+
+                            // Barrier magnitude: dΦ_barrier/d(dist) = w_threat·(1/d_b − 1/margin)
+                            let mag;
+                            if (dist_to_boundary > 0.1) {
+                                mag = params.w_threat * (1.0 / dist_to_boundary - 1.0 / sense_margin);
+                            } else {
+                                mag = params.w_threat * (1.0 / 0.1 - 1.0 / sense_margin);
+                            }
+
+                            // d(dist_to_boundary)/dθ = −e_x sinθ + e_y cosθ
+                            let dd_boundary_dtheta = -ex * sinT + ey * cosT;
+
+                            // Potential gradient: dΦ_threat/dθ = mag · d(d_b)/dθ
+                            dPhi += mag * dd_boundary_dtheta;
+
+                            // Vortex term
+                            let cross = ex * gy - ey * gx;
+                            let sign = cross >= 0 ? 1 : -1;
+                            dPhi += mag * 0.9 * sign * (ex * cosT + ey * sinT);
+                        }
+                    }
+                } else {
+                    const dth = 0.05;
+                    for (const T of threats) {
+                        const get_db = (th) => {
+                            let px = this.pos[0] + Math.cos(th);
+                            let py = this.pos[1] + Math.sin(th);
+                            let dx = px - T[0], dy = py - T[1];
+                            let dist = Math.sqrt(dx*dx + dy*dy);
+                            
+                            let LOS = Math.atan2(-dy, -dx); 
+                            let xi = th - LOS;
+                            while(xi > Math.PI) xi -= 2*Math.PI;
+                            while(xi < -Math.PI) xi += 2*Math.PI;
+                            
+                            let a_turn = params.V_cmd / params.w_max;
+                            let eps_A = params.eps_A;
+                            let mu = params.mu;
+                            let R = params.R_threat;
+                            let r = params.r_safe;
+                            
+                            let sign_xi = xi >= 0 ? 1 : -1;
+                            let Dx = a_turn * Math.sin(eps_A) + (mu * R - a_turn * eps_A) * Math.cos(eps_A);
+                            let Dy = a_turn * (1 - Math.cos(eps_A)) + sign_xi * (mu * R - a_turn * eps_A) * Math.sin(eps_A);
+                            
+                            let mu_hat = Math.sqrt(Dx*Dx + Dy*Dy) / R;
+                            let eps_hat = Math.atan2(Dy, Dx);
+                            
+                            let abs_xi = Math.abs(xi);
+                            let term1 = Math.cos(abs_xi + eps_hat);
+                            let val2 = Math.pow((R+r)/(mu_hat * R), 2) - Math.pow(Math.sin(abs_xi + eps_hat), 2);
+                            let term2 = val2 > 0 ? Math.sqrt(val2) : 0;
+                            
+                            let rho = mu_hat * R * (term1 + term2);
+                            return dist - rho;
+                        };
+
+                        let db_center = get_db(theta);
+                        
+                        if (db_center < sense_margin) {
+                            let db_plus = get_db(theta + dth);
+                            let db_minus = get_db(theta - dth);
+                            let dd_boundary_dtheta = (db_plus - db_minus) / (2 * dth);
+                            
+                            let mag;
+                            if (db_center > 0.1) {
+                                mag = params.w_threat * (1.0 / db_center - 1.0 / sense_margin);
+                            } else {
+                                mag = params.w_threat * (1.0 / 0.1 - 1.0 / sense_margin);
+                            }
+                            
+                            dPhi += mag * dd_boundary_dtheta;
+                            
+                            let px_pred = this.pos[0] + cosT;
+                            let py_pred = this.pos[1] + sinT;
+                            let dx_t = px_pred - T[0];
+                            let dy_t = py_pred - T[1];
+                            let len_t = Math.sqrt(dx_t*dx_t + dy_t*dy_t);
+                            if (len_t > 1e-6) {
+                                let ex = dx_t / len_t;
+                                let ey = dy_t / len_t;
+                                let cross = ex * gy - ey * gx;
+                                let sign = cross >= 0 ? 1 : -1;
+                                dPhi += mag * 0.9 * sign * (ex * cosT + ey * sinT);
+                            }
+                        }
+                    }
+                }
+
+                // ω = clip(η · dΦ/dθ, −ω_max, ω_max)
+                let omega = params.eta * dPhi;
+                return Math.max(-params.w_max, Math.min(params.w_max, omega));
+            }
+
+            step(omega) {
+                if (this.reachedGoal) return;
+                
+                this.theta += omega * params.dt;
+                const fw = this.waypoints[this.waypoints.length - 1];
+                const dx = fw[0] - this.pos[0], dy = fw[1] - this.pos[1];
+                const distFinal = Math.sqrt(dx * dx + dy * dy);
+
+                let v = params.V_cmd;
+                if (distFinal < 8.0 && this.goalIdx === this.waypoints.length - 1) {
+                    // Smooth cubic deceleration: v approaches 0 smoothly
+                    let t = distFinal / 8.0;
+                    v = params.V_cmd * t * t * (3 - 2 * t);  // smoothstep
+                }
+                if (distFinal < 0.3 && this.goalIdx === this.waypoints.length - 1) {
+                    v = 0;
+                    this.reachedGoal = true;
+                }
+
+                this.pos[0] += v * Math.cos(this.theta) * params.dt;
+                this.pos[1] += v * Math.sin(this.theta) * params.dt;
+
+                if (this.path.length > 2500) this.path.shift();
+                this.path.push([...this.pos]);
+                this.swarmHistory.push(this.swarmId);
+            }
+        }
+
+        // ===========================
+        // Swarm Manager
+        // ===========================
+        function manageSwarms(agents) {
+            const swarms = {};
+            for (const a of agents) {
+                if (a.reachedGoal) {
+                    a.swarmId = a.id;
+                    continue;
+                }
+                if (!swarms[a.swarmId]) swarms[a.swarmId] = [];
+                swarms[a.swarmId].push(a);
+            }
+
+            const swarmMeanGoals = {};
+            for (const [sid, members] of Object.entries(swarms)) {
+                let mx = 0, my = 0;
+                for (const m of members) { mx += m.individualGoal[0]; my += m.individualGoal[1]; }
+                swarmMeanGoals[sid] = [mx / members.length, my / members.length];
+            }
+
+            for (const a of agents) {
+                if (a.reachedGoal) continue;
+                if (a.cooldown > 0) { a.cooldown--; continue; }
+
+                // Force leave swarm when close to individual goal
+                const fw = a.waypoints[a.waypoints.length - 1];
+                const distToOwnGoal = Math.sqrt((fw[0] - a.pos[0])**2 + (fw[1] - a.pos[1])**2);
+                if (distToOwnGoal < 10.0 && swarms[a.swarmId] && swarms[a.swarmId].length > 1) {
+                    a.swarmId = a.id;
+                    a.cooldown = 50;
+                    swarms[a.swarmId] = [a];
+                    swarmMeanGoals[a.swarmId] = [...a.individualGoal];
+                    continue;
+                }
+
+                const gdx = a.individualGoal[0] - a.pos[0], gdy = a.individualGoal[1] - a.pos[1];
+                const gn = Math.sqrt(gdx * gdx + gdy * gdy);
+                const ghx = gn > 0 ? gdx / gn : 0, ghy = gn > 0 ? gdy / gn : 0;
+
+                const inGroup = swarms[a.swarmId] && swarms[a.swarmId].length > 1;
+
+                if (inGroup) {
+                    const sm = swarmMeanGoals[a.swarmId];
+                    const sdx = sm[0] - a.pos[0], sdy = sm[1] - a.pos[1];
+                    const sn = Math.sqrt(sdx * sdx + sdy * sdy);
+                    const shx = sn > 0 ? sdx / sn : 0, shy = sn > 0 ? sdy / sn : 0;
+                    
+                    let hasNeighborInRange = false;
+                    for (const m of swarms[a.swarmId]) {
+                        if (m.id === a.id) continue;
+                        const dist = Math.sqrt((a.pos[0] - m.pos[0])**2 + (a.pos[1] - m.pos[1])**2);
+                        if (dist <= params.R_sense) {
+                            hasNeighborInRange = true;
+                            break;
+                        }
+                    }
+
+                    if (ghx * shx + ghy * shy < params.gamma_stay || !hasNeighborInRange) {
+                        a.swarmId = a.id;
+                        a.cooldown = 30;
+                        swarms[a.swarmId] = [a];
+                        swarmMeanGoals[a.swarmId] = [...a.individualGoal];
+                    }
+                } else {
+                    let bestSwarm = null, bestAlign = params.gamma_join;
+                    for (const [sid, members] of Object.entries(swarms)) {
+                        if (+sid === a.swarmId) continue;
+                        
+                        let hasNeighborInRange = false;
+                        for (const m of members) {
+                            const dist = Math.sqrt((a.pos[0] - m.pos[0])**2 + (a.pos[1] - m.pos[1])**2);
+                            if (dist <= params.R_sense) {
+                                hasNeighborInRange = true;
+                                break;
+                            }
+                        }
+                        
+                        if (!hasNeighborInRange) continue;
+
+                        const sm = swarmMeanGoals[sid];
+                        const sdx = sm[0] - a.pos[0], sdy = sm[1] - a.pos[1];
+                        const sn = Math.sqrt(sdx * sdx + sdy * sdy);
+                        const shx = sn > 0 ? sdx / sn : 0, shy = sn > 0 ? sdy / sn : 0;
+                        const align = ghx * shx + ghy * shy;
+                        if (align > bestAlign) { bestAlign = align; bestSwarm = +sid; }
+                    }
+                    if (bestSwarm !== null) { a.swarmId = bestSwarm; a.cooldown = 30; }
+                }
+            }
+            return swarmMeanGoals;
+        }
+
+        // ===========================
+        // Robot Configuration State
+        // ===========================
+        const DEFAULT_CONFIGS = [
+            { start: [0, -5], goal: [155, 5] },
+            { start: [0, 5], goal: [155, 15] },
+            { start: [-5, 0], goal: [145, 10] },
+            { start: [5, 0], goal: [160, 10] },
+        ];
+
+        const DEFAULT_STARTS_POOL = [
+            [0, -5], [0, 5], [-5, 0], [5, 0],
+            [-5, -5], [5, 5], [-5, 5], [5, -5],
+        ];
+        const DEFAULT_GOALS_POOL = [
+            [100, 40], [100, 40], [100, -40], [100, -40],
+            [100, 20], [100, -20], [100, 0], [100, 10],
+        ];
+
+        let robotConfigs = DEFAULT_CONFIGS.map(c => ({ start: [...c.start], goal: [...c.goal] }));
+
+        function generateDefaultConfig(idx) {
+            return {
+                start: [...(DEFAULT_STARTS_POOL[idx] || [idx * 3, 0])],
+                goal: [...(DEFAULT_GOALS_POOL[idx] || [100, (idx - 4) * 15])],
+            };
+        }
+
+        // ===========================
+        // Simulation State
+        // ===========================
+        let agents = [];
+        let threats = [];
+        let threatHulls = [];
+        let simTime = 0;
+        let paused = false;
+        let simSpeed = 1.0;
+        const stepsPerFrame = 3;
+
+        // Convex Hull logic
+        function distToSegmentSquared(p, v, w) {
+            let l2 = (w[0] - v[0]) ** 2 + (w[1] - v[1]) ** 2;
+            if (l2 === 0) return { dist2: (p[0] - v[0]) ** 2 + (p[1] - v[1]) ** 2, closest: v };
+            let t = ((p[0] - v[0]) * (w[0] - v[0]) + (p[1] - v[1]) * (w[1] - v[1])) / l2;
+            t = Math.max(0, Math.min(1, t));
+            let closest = [v[0] + t * (w[0] - v[0]), v[1] + t * (w[1] - v[1])];
+            return { dist2: (p[0] - closest[0]) ** 2 + (p[1] - closest[1]) ** 2, closest: closest };
+        }
+
+        function isPointInConvexPolygon(p, hull) {
+            if (hull.length < 3) return false;
+            for (let i = 0; i < hull.length; i++) {
+                let v = hull[i];
+                let w = hull[(i + 1) % hull.length];
+                let cross = (w[0] - v[0]) * (p[1] - v[1]) - (w[1] - v[1]) * (p[0] - v[0]);
+                if (cross <= 0) return false;
+            }
+            return true;
+        }
+
+        function getConvexHull(points) {
+            if (points.length <= 1) return points;
+            let unique = [];
+            let seen = new Set();
+            for (let p of points) {
+                let key = p[0] + ',' + p[1];
+                if (!seen.has(key)) { seen.add(key); unique.push(p); }
+            }
+            if (unique.length <= 2) return unique;
+
+            let pts = unique.sort((a, b) => a[0] == b[0] ? a[1] - b[1] : a[0] - b[0]);
+            function cross(o, a, b) { return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]); }
+
+            let lower = [];
+            for (let p of pts) {
+                while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+                lower.push(p);
+            }
+
+            let upper = [];
+            for (let i = pts.length - 1; i >= 0; i--) {
+                let p = pts[i];
+                while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+                upper.push(p);
+            }
+
+            upper.pop(); lower.pop();
+            return lower.concat(upper);
+        }
+
+        function updateThreatHulls() {
+            if (!params.useConvexHull) {
+                threatHulls = threats.map(t => [t]);
+                return;
+            }
+            let adj = Array(threats.length).fill(0).map(() => []);
+            for (let i = 0; i < threats.length; i++) {
+                for (let j = i + 1; j < threats.length; j++) {
+                    let dx = threats[i][0] - threats[j][0];
+                    let dy = threats[i][1] - threats[j][1];
+                    if (Math.sqrt(dx * dx + dy * dy) <= 2 * params.R_threat) {
+                        adj[i].push(j);
+                        adj[j].push(i);
+                    }
+                }
+            }
+            let visited = Array(threats.length).fill(false);
+            let components = [];
+            for (let i = 0; i < threats.length; i++) {
+                if (!visited[i]) {
+                    let comp = [];
+                    let q = [i];
+                    visited[i] = true;
+                    while (q.length > 0) {
+                        let curr = q.shift();
+                        comp.push(threats[curr]);
+                        for (let n of adj[curr]) {
+                            if (!visited[n]) {
+                                visited[n] = true;
+                                q.push(n);
+                            }
+                        }
+                    }
+                    components.push(comp);
+                }
+            }
+            threatHulls = components.map(comp => getConvexHull(comp));
+        }
+
+        function initAgents() {
+            agents = robotConfigs.map((cfg, i) => new Agent(cfg.start, [cfg.goal], i));
+            simTime = 0;
+        }
+
+        function resetSim() {
+            initAgents();
+            threats = [];
+            updateDMCList();
+            document.getElementById('timeVal').textContent = '0.0';
+        }
+
+        function applyConfig() {
+            readConfigFromInputs();
+            initAgents();
+            simTime = 0;
+            document.getElementById('timeVal').textContent = '0.0';
+            showModeIndicator('Config Applied — Restarted', 'drag-mode');
+        }
+
+        // ===========================
+        // Canvas & Coordinates
+        // ===========================
+        const canvas = document.getElementById('simCanvas');
+        const ctx = canvas.getContext('2d');
+
+        const WORLD = { xMin: -30, xMax: 130, yMin: -80, yMax: 80 };
+        let W, H, scale, offX, offY;
+
+        function resizeCanvas() {
+            const container = canvas.parentElement;
+            const dpr = window.devicePixelRatio || 1;
+            W = container.clientWidth;
+            H = container.clientHeight;
+            canvas.width = W * dpr;
+            canvas.height = H * dpr;
+            canvas.style.width = W + 'px';
+            canvas.style.height = H + 'px';
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+            const sx = W / (WORLD.xMax - WORLD.xMin);
+            const sy = H / (WORLD.yMax - WORLD.yMin);
+            scale = Math.min(sx, sy) * 0.92;
+            offX = W / 2 - ((WORLD.xMax + WORLD.xMin) / 2) * scale;
+            offY = H / 2 + ((WORLD.yMax + WORLD.yMin) / 2) * scale;
+        }
+
+        function worldToScreen(x, y) { return [x * scale + offX, -y * scale + offY]; }
+        function screenToWorld(sx, sy) { return [(sx - offX) / scale, -(sy - offY) / scale]; }
+
+        // ===========================
+        // Drag & Mouse Interaction
+        // ===========================
+        let dragState = null;   // { type: 'start'|'goal', idx: number }
+        let hoveredMarker = null; // { type: 'start'|'goal', idx: number }
+        let mouseDownPos = null;
+        const MARKER_HIT_RADIUS = 14;
+        const DRAG_THRESHOLD = 4;
+
+        canvas.addEventListener('mousedown', (e) => {
+            if (e.button !== 0) return; // only left-click
+            const rect = canvas.getBoundingClientRect();
+            const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+            mouseDownPos = { x: mx, y: my };
+
+            // Check if near a start or goal config marker
+            for (let i = 0; i < robotConfigs.length; i++) {
+                const [sx, sy] = worldToScreen(robotConfigs[i].start[0], robotConfigs[i].start[1]);
+                if (Math.sqrt((mx - sx) ** 2 + (my - sy) ** 2) < MARKER_HIT_RADIUS) {
+                    dragState = { type: 'start', idx: i };
+                    canvas.style.cursor = 'grabbing';
+                    return;
+                }
+                const [gx, gy] = worldToScreen(robotConfigs[i].goal[0], robotConfigs[i].goal[1]);
+                if (Math.sqrt((mx - gx) ** 2 + (my - gy) ** 2) < MARKER_HIT_RADIUS) {
+                    dragState = { type: 'goal', idx: i };
+                    canvas.style.cursor = 'grabbing';
+                    return;
+                }
+            }
+        });
+
+        canvas.addEventListener('mousemove', (e) => {
+            const rect = canvas.getBoundingClientRect();
+            const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+
+            if (dragState) {
+                const [wx, wy] = screenToWorld(mx, my);
+                if (dragState.type === 'start') {
+                    robotConfigs[dragState.idx].start = [Math.round(wx * 10) / 10, Math.round(wy * 10) / 10];
+                } else {
+                    robotConfigs[dragState.idx].goal = [Math.round(wx * 10) / 10, Math.round(wy * 10) / 10];
+                }
+                renderRobotConfig();
+                canvas.style.cursor = 'grabbing';
+                return;
+            }
+
+            // Hover detection
+            hoveredMarker = null;
+            for (let i = 0; i < robotConfigs.length; i++) {
+                const [sx, sy] = worldToScreen(robotConfigs[i].start[0], robotConfigs[i].start[1]);
+                if (Math.sqrt((mx - sx) ** 2 + (my - sy) ** 2) < MARKER_HIT_RADIUS) {
+                    hoveredMarker = { type: 'start', idx: i };
+                    break;
+                }
+                const [gx, gy] = worldToScreen(robotConfigs[i].goal[0], robotConfigs[i].goal[1]);
+                if (Math.sqrt((mx - gx) ** 2 + (my - gy) ** 2) < MARKER_HIT_RADIUS) {
+                    hoveredMarker = { type: 'goal', idx: i };
+                    break;
+                }
+            }
+            canvas.style.cursor = hoveredMarker ? 'grab' : 'crosshair';
+        });
+
+        canvas.addEventListener('mouseup', (e) => {
+            if (e.button !== 0) return;
+
+            if (dragState) {
+                dragState = null;
+                canvas.style.cursor = hoveredMarker ? 'grab' : 'crosshair';
+                return; // Was a drag, don't place DMC
+            }
+
+            // If it was a simple click (not a drag), place a DMC
+            if (mouseDownPos) {
+                const rect = canvas.getBoundingClientRect();
+                const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+                const dist = Math.sqrt((mx - mouseDownPos.x) ** 2 + (my - mouseDownPos.y) ** 2);
+
+                if (dist < DRAG_THRESHOLD && !hoveredMarker) {
+                    const [wx, wy] = screenToWorld(mx, my);
+                    threats.push([wx, wy]);
+                    updateDMCList();
+                    showModeIndicator('DMC Placed', 'add-mode');
+                }
+            }
+            mouseDownPos = null;
+        });
+
+        canvas.addEventListener('mouseleave', () => {
+            if (dragState) { dragState = null; }
+            hoveredMarker = null;
+            mouseDownPos = null;
+        });
+
+        canvas.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+            if (threats.length === 0) return;
+            const rect = canvas.getBoundingClientRect();
+            const [wx, wy] = screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
+
+            let bestIdx = 0, bestDist = Infinity;
+            threats.forEach((t, i) => {
+                const d = Math.sqrt((t[0] - wx) ** 2 + (t[1] - wy) ** 2);
+                if (d < bestDist) { bestDist = d; bestIdx = i; }
+            });
+            threats.splice(bestIdx, 1);
+            updateDMCList();
+            showModeIndicator('DMC Removed', 'remove-mode');
+        });
+
+        document.addEventListener('keydown', (e) => {
+            if (e.code === 'Space' && document.activeElement.tagName !== 'INPUT') { e.preventDefault(); togglePause(); }
+        });
+
+        function showModeIndicator(text, cls) {
+            const el = document.getElementById('modeIndicator');
+            el.textContent = text;
+            el.className = 'mode-indicator visible ' + cls;
+            clearTimeout(el._timeout);
+            el._timeout = setTimeout(() => el.classList.remove('visible'), 1400);
+        }
+
+        // ===========================
+        // Pause / Speed
+        // ===========================
+        function togglePause() {
+            paused = !paused;
+            const btn = document.getElementById('btnPlayPause');
+            const dot = document.getElementById('statusDot');
+            const txt = document.getElementById('statusText');
+            if (paused) { btn.innerHTML = '▶ Resume'; dot.classList.add('paused'); txt.textContent = 'Paused'; }
+            else { btn.innerHTML = '⏸ Pause'; dot.classList.remove('paused'); txt.textContent = 'Running'; }
+        }
+
+        function updateSpeed(val) {
+            simSpeed = +val;
+            document.getElementById('speedVal').textContent = val + '×';
+        }
+
+        // ===========================
+        // DMC List UI
+        // ===========================
+        function updateDMCList() {
+            updateThreatHulls();
+            const list = document.getElementById('dmcList');
+            document.getElementById('dmcCount').textContent = `(${threats.length})`;
+
+            if (threats.length === 0) {
+                list.innerHTML = '<div class="empty-state">Click on the canvas to place DMC threats</div>';
+                return;
+            }
+            list.innerHTML = threats.map((t, i) =>
+                `<div class="dmc-item">
+            <span>DMC ${i + 1}</span>
+            <span class="dmc-coords">(${t[0].toFixed(1)}, ${t[1].toFixed(1)})</span>
+            <button class="dmc-remove" onclick="removeDMC(${i})">✕</button>
+        </div>`
+            ).join('');
+        }
+
+        function removeDMC(idx) { threats.splice(idx, 1); updateDMCList(); }
+
+        function clearAllDMCs() {
+            threats = [];
+            updateDMCList();
+            showModeIndicator('All DMCs Cleared', 'remove-mode');
+        }
+
+        // ===========================
+        // Robot Configuration UI
+        // ===========================
+        function renderRobotConfig() {
+            const container = document.getElementById('robotConfigList');
+            document.getElementById('robotCountDisplay').textContent = robotConfigs.length;
+
+            container.innerHTML = robotConfigs.map((cfg, i) => {
+                const c = AGENT_COLORS[i % AGENT_COLORS.length];
+                return `<div class="robot-config-row" style="border-color:${c.main}30">
+            <div class="robot-config-header">
+                <span class="agent-dot" style="background:${c.main};box-shadow:0 0 6px ${c.main}"></span>
+                Robot ${i}
+            </div>
+            <div class="robot-config-fields">
+                <span class="coord-label start-label">S</span>
+                <input type="number" class="coord-input" value="${cfg.start[0]}" step="1"
+                       onchange="robotConfigs[${i}].start[0]=+this.value" id="cfg-s-x-${i}">
+                <input type="number" class="coord-input" value="${cfg.start[1]}" step="1"
+                       onchange="robotConfigs[${i}].start[1]=+this.value" id="cfg-s-y-${i}">
+                <span class="coord-label goal-label">G</span>
+                <input type="number" class="coord-input" value="${cfg.goal[0]}" step="1"
+                       onchange="robotConfigs[${i}].goal[0]=+this.value" id="cfg-g-x-${i}">
+                <input type="number" class="coord-input" value="${cfg.goal[1]}" step="1"
+                       onchange="robotConfigs[${i}].goal[1]=+this.value" id="cfg-g-y-${i}">
+            </div>
+        </div>`;
+            }).join('');
+        }
+
+        function readConfigFromInputs() {
+            for (let i = 0; i < robotConfigs.length; i++) {
+                const sx = document.getElementById(`cfg-s-x-${i}`);
+                const sy = document.getElementById(`cfg-s-y-${i}`);
+                const gx = document.getElementById(`cfg-g-x-${i}`);
+                const gy = document.getElementById(`cfg-g-y-${i}`);
+                if (sx) robotConfigs[i].start[0] = +sx.value;
+                if (sy) robotConfigs[i].start[1] = +sy.value;
+                if (gx) robotConfigs[i].goal[0] = +gx.value;
+                if (gy) robotConfigs[i].goal[1] = +gy.value;
+            }
+        }
+
+        function changeRobotCount(delta) {
+            readConfigFromInputs();
+            const newCount = Math.max(1, Math.min(8, robotConfigs.length + delta));
+            if (newCount === robotConfigs.length) return;
+
+            if (newCount > robotConfigs.length) {
+                // Add robots
+                while (robotConfigs.length < newCount) {
+                    robotConfigs.push(generateDefaultConfig(robotConfigs.length));
+                }
+            } else {
+                // Remove robots
+                robotConfigs.length = newCount;
+            }
+            renderRobotConfig();
+        }
+
+        // ===========================
+        // Agent Status Cards
+        // ===========================
+        function updateAgentCards() {
+            const container = document.getElementById('agentCards');
+            // Adjust grid for many robots
+            container.style.gridTemplateColumns = agents.length > 4 ? '1fr 1fr 1fr' : '1fr 1fr';
+
+            container.innerHTML = agents.map((a, i) => {
+                const c = AGENT_COLORS[i % AGENT_COLORS.length];
+                const swarmColor = SWARM_COLORS[a.swarmId % SWARM_COLORS.length];
+                const goalDist = Math.sqrt(
+                    (a.waypoints[a.waypoints.length - 1][0] - a.pos[0]) ** 2 +
+                    (a.waypoints[a.waypoints.length - 1][1] - a.pos[1]) ** 2
+                ).toFixed(1);
+
+                let inThreat = false;
+                for (const t of threats) {
+                    const d = Math.sqrt((a.pos[0] - t[0]) ** 2 + (a.pos[1] - t[1]) ** 2);
+                    if (d < params.R_threat) { inThreat = true; break; }
+                }
+
+                return `<div class="agent-card" style="border-color:${inThreat ? 'var(--danger)' : c.main + '30'}">
+            <div class="agent-header">
+                <span class="agent-dot" style="background:${c.main};box-shadow:0 0 5px ${c.main}"></span>
+                R${i}
+            </div>
+            <div class="agent-info-line">
+                (${a.pos[0].toFixed(0)}, ${a.pos[1].toFixed(0)})<br>
+                Dist: ${goalDist}m<br>
+                Swm: <span style="color:${swarmColor};font-weight:600">${a.reachedGoal ? 'DONE' : a.swarmId}</span>
+                ${inThreat ? '<br><span style="color:var(--danger);font-weight:600">⚠ BEZ</span>' : ''}
+            </div>
+        </div>`;
+            }).join('');
+        }
+
+        // ===========================
+        // Rendering
+        // ===========================
+        function drawGrid() {
+            ctx.strokeStyle = 'rgba(99,102,241,0.06)';
+            ctx.lineWidth = 1;
+            for (let x = -20; x <= 120; x += 10) {
+                const [sx, sy1] = worldToScreen(x, WORLD.yMin);
+                const [, sy2] = worldToScreen(x, WORLD.yMax);
+                ctx.beginPath(); ctx.moveTo(sx, sy1); ctx.lineTo(sx, sy2); ctx.stroke();
+            }
+            for (let y = -70; y <= 70; y += 10) {
+                const [sx1, sy] = worldToScreen(WORLD.xMin, y);
+                const [sx2] = worldToScreen(WORLD.xMax, y);
+                ctx.beginPath(); ctx.moveTo(sx1, sy); ctx.lineTo(sx2, sy); ctx.stroke();
+            }
+            ctx.fillStyle = 'rgba(148,163,184,0.25)';
+            ctx.font = '10px Inter';
+            ctx.textAlign = 'center';
+            for (let x = 0; x <= 100; x += 20) {
+                const [sx, sy] = worldToScreen(x, WORLD.yMin + 5);
+                ctx.fillText(x + 'm', sx, sy);
+            }
+            ctx.textAlign = 'right';
+            for (let y = -60; y <= 60; y += 20) {
+                const [sx, sy] = worldToScreen(WORLD.xMin + 5, y);
+                ctx.fillText(y + 'm', sx, sy);
+            }
+        }
+
+        function drawConfigMarkers() {
+            for (let i = 0; i < robotConfigs.length; i++) {
+                const c = AGENT_COLORS[i % AGENT_COLORS.length];
+                const isHoverStart = hoveredMarker && hoveredMarker.type === 'start' && hoveredMarker.idx === i;
+                const isHoverGoal = hoveredMarker && hoveredMarker.type === 'goal' && hoveredMarker.idx === i;
+                const isDragStart = dragState && dragState.type === 'start' && dragState.idx === i;
+                const isDragGoal = dragState && dragState.type === 'goal' && dragState.idx === i;
+
+                // Dashed line from start to goal
+                const [sx, sy] = worldToScreen(robotConfigs[i].start[0], robotConfigs[i].start[1]);
+                const [gx, gy] = worldToScreen(robotConfigs[i].goal[0], robotConfigs[i].goal[1]);
+                ctx.strokeStyle = c.main + '18';
+                ctx.lineWidth = 1;
+                ctx.setLineDash([4, 6]);
+                ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(gx, gy); ctx.stroke();
+                ctx.setLineDash([]);
+
+                // Start marker (hollow circle)
+                const sRadius = (isHoverStart || isDragStart) ? 11 : 8;
+                const sAlpha = (isHoverStart || isDragStart) ? 'ff' : '80';
+                ctx.strokeStyle = c.main + sAlpha;
+                ctx.lineWidth = (isHoverStart || isDragStart) ? 2.5 : 1.5;
+                ctx.beginPath(); ctx.arc(sx, sy, sRadius, 0, Math.PI * 2); ctx.stroke();
+
+                if (isHoverStart || isDragStart) {
+                    // Glow
+                    ctx.fillStyle = c.main + '15';
+                    ctx.beginPath(); ctx.arc(sx, sy, sRadius + 6, 0, Math.PI * 2); ctx.fill();
+                }
+
+                // "S" label
+                ctx.fillStyle = c.main + sAlpha;
+                ctx.font = '600 9px Inter';
+                ctx.textAlign = 'center';
+                ctx.fillText('S' + i, sx, sy - sRadius - 4);
+
+                // Goal marker (X mark)
+                const gSize = (isHoverGoal || isDragGoal) ? 9 : 6;
+                const gAlpha = (isHoverGoal || isDragGoal) ? 'ff' : '99';
+                ctx.strokeStyle = c.main + gAlpha;
+                ctx.lineWidth = (isHoverGoal || isDragGoal) ? 2.5 : 2;
+                ctx.beginPath();
+                ctx.moveTo(gx - gSize, gy - gSize); ctx.lineTo(gx + gSize, gy + gSize);
+                ctx.moveTo(gx + gSize, gy - gSize); ctx.lineTo(gx - gSize, gy + gSize);
+                ctx.stroke();
+
+                if (isHoverGoal || isDragGoal) {
+                    ctx.fillStyle = c.main + '15';
+                    ctx.beginPath(); ctx.arc(gx, gy, gSize + 6, 0, Math.PI * 2); ctx.fill();
+                }
+
+                // "G" label
+                ctx.fillStyle = c.main + gAlpha;
+                ctx.fillText('G' + i, gx, gy - gSize - 4);
+            }
+        }
+
+        function drawHullOfCircles(ctx, screenHull, r) {
+            if (screenHull.length === 0) return;
+            if (screenHull.length === 1) {
+                ctx.beginPath();
+                ctx.arc(screenHull[0][0], screenHull[0][1], r, 0, Math.PI * 2);
+                return;
+            }
+            if (screenHull.length === 2) {
+                let dx = screenHull[1][0] - screenHull[0][0];
+                let dy = screenHull[1][1] - screenHull[0][1];
+                let len = Math.sqrt(dx * dx + dy * dy);
+                if (len === 0) {
+                    ctx.beginPath();
+                    ctx.arc(screenHull[0][0], screenHull[0][1], r, 0, Math.PI * 2);
+                    return;
+                }
+                let nx = -dy / len, ny = dx / len;
+
+                let p0x = screenHull[0][0], p0y = screenHull[0][1];
+                let p1x = screenHull[1][0], p1y = screenHull[1][1];
+
+                ctx.beginPath();
+                ctx.moveTo(p0x + r * nx, p0y + r * ny);
+                ctx.lineTo(p1x + r * nx, p1y + r * ny);
+
+                let a1 = Math.atan2(ny, nx);
+                let a2 = Math.atan2(-ny, -nx);
+                ctx.arc(p1x, p1y, r, a1, a2, true);
+
+                ctx.lineTo(p0x - r * nx, p0y - r * ny);
+                ctx.arc(p0x, p0y, r, a2, a1, true);
+                ctx.closePath();
+                return;
+            }
+
+            ctx.beginPath();
+            for (let i = 0; i < screenHull.length; i++) {
+                let p0 = screenHull[i];
+                let p1 = screenHull[(i + 1) % screenHull.length];
+                let p_prev = screenHull[(i - 1 + screenHull.length) % screenHull.length];
+
+                let dx = p1[0] - p0[0], dy = p1[1] - p0[1];
+                let len = Math.sqrt(dx * dx + dy * dy);
+                let nx = -dy / len, ny = dx / len;
+
+                let dx_prev = p0[0] - p_prev[0], dy_prev = p0[1] - p_prev[1];
+                let len_prev = Math.sqrt(dx_prev * dx_prev + dy_prev * dy_prev);
+                let nx_prev = -dy_prev / len_prev, ny_prev = dx_prev / len_prev;
+
+                let a1 = Math.atan2(ny_prev, nx_prev);
+                let a2 = Math.atan2(ny, nx);
+
+                if (i === 0) {
+                    ctx.moveTo(p0[0] + r * nx_prev, p0[1] + r * ny_prev);
+                }
+
+                ctx.arc(p0[0], p0[1], r, a1, a2, true);
+                ctx.lineTo(p1[0] + r * nx, p1[1] + r * ny);
+            }
+            ctx.closePath();
+        }
+
+        function drawThreats() {
+            if (params.useConvexHull && threatHulls.length > 0) {
+                ctx.fillStyle = 'rgba(239, 68, 68, 0.08)';
+                ctx.strokeStyle = 'rgba(239, 68, 68, 0.35)';
+                ctx.lineWidth = 1.5;
+                ctx.setLineDash([6, 4]);
+
+                let r = params.R_threat * scale;
+
+                for (const hull of threatHulls) {
+                    let screenHull = hull.map(p => worldToScreen(p[0], p[1]));
+                    drawHullOfCircles(ctx, screenHull, r);
+                    ctx.fill();
+                    ctx.stroke();
+                }
+                ctx.setLineDash([]);
+            }
+
+            for (const t of threats) {
+                const [sx, sy] = worldToScreen(t[0], t[1]);
+                const r = params.R_threat * scale;
+
+                const pulsePhase = (Date.now() / 1000) % 1;
+                const pulseR = r * (1 + 0.03 * Math.sin(pulsePhase * Math.PI * 2));
+
+                const grad = ctx.createRadialGradient(sx, sy, 0, sx, sy, pulseR);
+                grad.addColorStop(0, 'rgba(239,68,68,0.12)');
+                grad.addColorStop(0.7, 'rgba(239,68,68,0.06)');
+                grad.addColorStop(1, 'rgba(239,68,68,0)');
+                ctx.fillStyle = grad;
+                ctx.beginPath(); ctx.arc(sx, sy, pulseR, 0, Math.PI * 2); ctx.fill();
+
+                if (!params.useConvexHull) {
+                    ctx.strokeStyle = params.useTEZ ? 'rgba(239,68,68,0.1)' : 'rgba(239,68,68,0.35)';
+                    ctx.lineWidth = 1.5;
+                    ctx.setLineDash([6, 4]);
+                    ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2); ctx.stroke();
+                    ctx.setLineDash([]);
+                }
+
+                ctx.fillStyle = '#ef4444';
+                const iconSize = 7;
+                ctx.beginPath();
+                ctx.moveTo(sx, sy - iconSize);
+                ctx.lineTo(sx + iconSize * 0.866, sy + iconSize * 0.5);
+                ctx.lineTo(sx - iconSize * 0.866, sy + iconSize * 0.5);
+                ctx.closePath();
+                ctx.fill();
+
+                ctx.shadowColor = '#ef4444'; ctx.shadowBlur = 12; ctx.fill(); ctx.shadowBlur = 0;
+
+                ctx.fillStyle = 'rgba(239,68,68,0.7)';
+                ctx.font = '500 10px Inter';
+                ctx.textAlign = 'center';
+                ctx.fillText('DMC', sx, sy - iconSize - 6);
+            }
+        }
+
+        function getTEZPolygon(T, theta) {
+            let R = params.R_threat;
+            let r = params.r_safe;
+            let a_turn = params.V_cmd / params.w_max;
+            let eps_A = params.eps_A;
+            let mu = params.mu;
+            
+            let pts = [];
+            let N = 60;
+            for (let i = 0; i <= N; i++) {
+                let xi = -Math.PI + (2 * Math.PI * i) / N;
+                let sign_xi = xi >= 0 ? 1 : -1;
+                let Dx = a_turn * Math.sin(eps_A) + (mu * R - a_turn * eps_A) * Math.cos(eps_A);
+                let Dy = a_turn * (1 - Math.cos(eps_A)) + sign_xi * (mu * R - a_turn * eps_A) * Math.sin(eps_A);
+                
+                let mu_hat = Math.sqrt(Dx*Dx + Dy*Dy) / R;
+                let eps_hat = Math.atan2(Dy, Dx);
+                
+                let abs_xi = Math.abs(xi);
+                let term1 = Math.cos(abs_xi + eps_hat);
+                let val2 = Math.pow((R+r)/(mu_hat * R), 2) - Math.pow(Math.sin(abs_xi + eps_hat), 2);
+                let term2 = val2 > 0 ? Math.sqrt(val2) : 0;
+                
+                let rho = mu_hat * R * (term1 + term2);
+                
+                let phi = theta - xi - Math.PI;
+                pts.push([T[0] + rho * Math.cos(phi), T[1] + rho * Math.sin(phi)]);
+            }
+            return pts;
+        }
+
+        function drawAgents() {
+            for (let i = 0; i < agents.length; i++) {
+                const a = agents[i];
+                const c = AGENT_COLORS[i % AGENT_COLORS.length];
+                const path = a.path;
+
+                // Trail
+                if (path.length > 1) {
+                    ctx.beginPath();
+                    const [sx0, sy0] = worldToScreen(path[0][0], path[0][1]);
+                    ctx.moveTo(sx0, sy0);
+                    for (let j = 1; j < path.length; j++) {
+                        const [sx, sy] = worldToScreen(path[j][0], path[j][1]);
+                        ctx.lineTo(sx, sy);
+                    }
+                    ctx.strokeStyle = c.trail;
+                    ctx.lineWidth = 2;
+                    ctx.stroke();
+                }
+
+                // Current position
+                const [sx, sy] = worldToScreen(a.pos[0], a.pos[1]);
+
+                // Glow
+                const glow = ctx.createRadialGradient(sx, sy, 0, sx, sy, 18);
+                glow.addColorStop(0, c.main + '40');
+                glow.addColorStop(1, c.main + '00');
+                ctx.fillStyle = glow;
+                ctx.beginPath(); ctx.arc(sx, sy, 18, 0, Math.PI * 2); ctx.fill();
+
+                // Heading triangle
+                const hLen = 12, hWidth = 6;
+                const hx = Math.cos(a.theta), hy = -Math.sin(a.theta);
+                ctx.fillStyle = c.main;
+                ctx.beginPath();
+                ctx.moveTo(sx + hx * hLen, sy + hy * hLen);
+                ctx.lineTo(sx + (-hy) * hWidth - hx * 4, sy + (hx) * hWidth - hy * 4);
+                ctx.lineTo(sx - (-hy) * hWidth - hx * 4, sy - (hx) * hWidth - hy * 4);
+                ctx.closePath();
+                ctx.fill();
+
+                // Core dot
+                ctx.fillStyle = c.main;
+                ctx.shadowColor = c.main; ctx.shadowBlur = 10;
+                ctx.beginPath(); ctx.arc(sx, sy, 5, 0, Math.PI * 2); ctx.fill();
+                ctx.shadowBlur = 0;
+
+                // Label
+                ctx.fillStyle = c.main;
+                ctx.font = '600 11px Inter';
+                ctx.textAlign = 'center';
+                ctx.fillText(`R${i}`, sx, sy - 14);
+                
+                // Draw TEZ
+                if (params.useTEZ) {
+                    ctx.strokeStyle = c.main + '80'; 
+                    ctx.lineWidth = 1;
+                    ctx.setLineDash([3, 3]);
+                    for (const T of threats) {
+                        let poly = getTEZPolygon(T, a.theta);
+                        ctx.beginPath();
+                        for (let k = 0; k < poly.length; k++) {
+                            let [px, py] = worldToScreen(poly[k][0], poly[k][1]);
+                            if (k === 0) ctx.moveTo(px, py);
+                            else ctx.lineTo(px, py);
+                        }
+                        ctx.closePath();
+                        ctx.stroke();
+                    }
+                    ctx.setLineDash([]);
+                }
+            }
+        }
+
+        function render() {
+            ctx.clearRect(0, 0, W, H);
+            drawGrid();
+            drawConfigMarkers();
+            drawThreats();
+            drawAgents();
+        }
+
+        // ===========================
+        // Main Loop
+        // ===========================
+        let lastCardUpdate = 0;
+
+        function loop() {
+            if (!paused) {
+                const stepsThisFrame = Math.max(1, Math.round(stepsPerFrame * simSpeed));
+                for (let s = 0; s < stepsThisFrame; s++) {
+                    for (const a of agents) a.updateWaypoint();
+                    const swarmMeanGoals = manageSwarms(agents);
+                    const omegas = agents.map(a => {
+                        if (a.reachedGoal) return 0;
+                        const sg = swarmMeanGoals[a.swarmId] || [...a.individualGoal];
+                        return a.computeGradientAscent(agents, threatHulls, sg);
+                    });
+                    agents.forEach((a, i) => a.step(omegas[i]));
+                    simTime += params.dt;
+                }
+                document.getElementById('timeVal').textContent = simTime.toFixed(1);
+            }
+
+            render();
+
+            if (Date.now() - lastCardUpdate > 250) {
+                updateAgentCards();
+                lastCardUpdate = Date.now();
+            }
+
+            requestAnimationFrame(loop);
+        }
+
+        // ===========================
+        // Init
+        // ===========================
+        window.addEventListener('resize', resizeCanvas);
+        resizeCanvas();
+        initAgents();
+        renderRobotConfig();
+        updateDMCList();
+        updateAgentCards();
+        loop();
+    </script>
+</body>
+
+</html>

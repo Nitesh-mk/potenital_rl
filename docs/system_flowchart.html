@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>How the code actually runs</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 32px; color: #1a1a1a; background: #fff; }
+    h1 { font-size: 22px; margin: 0 0 4px; }
+    .sub { color: #666; margin: 0 0 24px; font-size: 14px; }
+    svg { max-width: 100%; height: auto; display: block; }
+    h2 { font-size: 16px; margin: 28px 0 8px; }
+    .note { color: #555; font-size: 14px; margin: 0 0 14px; max-width: 920px; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .card { border: 1px solid #ddd; border-radius: 8px; padding: 14px 16px; background: #fafafa; }
+    .card h3 { margin: 0 0 8px; font-size: 14px; }
+    .card p, .card li { margin: 4px 0; font-size: 13px; color: #333; }
+    .label { font-weight: 600; margin-top: 10px; }
+    table { border-collapse: collapse; width: 100%; font-size: 13px; }
+    th, td { border: 1px solid #ddd; padding: 8px 10px; text-align: left; vertical-align: top; }
+    th { background: #f4f4f4; }
+    code { font-size: 12px; background: #f2f2f2; padding: 1px 4px; border-radius: 3px; }
+    ol { margin: 8px 0 0 18px; padding: 0; }
+  </style>
+</head>
+<body>
+  <h1>How one simulation step actually works</h1>
+  <p class="sub">Traced from <code>swarm_pettingzoo_env.py</code> → <code>dynamic_swarm_rl.py</code>. Heuristic/RL only chooses cooperate vs solo. Everything else is shared.</p>
+
+  <svg viewBox="0 0 1060 330" width="1060" height="330">
+    <defs>
+      <marker id="arr" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+        <path d="M0,0 L10,4 L0,8 Z" fill="#888"/>
+      </marker>
+      <marker id="arrA" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+        <path d="M0,0 L10,4 L0,8 Z" fill="#2a8f9f"/>
+      </marker>
+    </defs>
+
+    <!-- 1 Robot belief -->
+    <rect x="16" y="28" width="168" height="70" rx="6" fill="#f3f3f3" stroke="#bbb" stroke-width="1.5"/>
+    <text x="100" y="50" text-anchor="middle" font-size="13" font-weight="600">Robot belief</text>
+    <text x="100" y="68" text-anchor="middle" font-size="10" fill="#555">EKF pose x_hat, cov P</text>
+    <text x="100" y="82" text-anchor="middle" font-size="10" fill="#555">goal + ego image</text>
+
+    <!-- 2 Decision -->
+    <rect x="228" y="28" width="168" height="70" rx="6" fill="#2a8f9f" stroke="#2a8f9f" stroke-width="1.5"/>
+    <text x="312" y="50" text-anchor="middle" font-size="13" font-weight="600" fill="#fff">Heuristic / RL</text>
+    <text x="312" y="68" text-anchor="middle" font-size="10" fill="#e8f6f8">only output: coop or solo</text>
+    <text x="312" y="82" text-anchor="middle" font-size="10" fill="#e8f6f8">does not steer the robot</text>
+
+    <!-- 3 Swarm manager -->
+    <rect x="440" y="28" width="168" height="70" rx="6" fill="#f3f3f3" stroke="#bbb" stroke-width="1.5"/>
+    <text x="524" y="50" text-anchor="middle" font-size="13" font-weight="600">Swarm manager</text>
+    <text x="524" y="68" text-anchor="middle" font-size="10" fill="#555">join / leave / merge</text>
+    <text x="524" y="82" text-anchor="middle" font-size="10" fill="#555">from proximity + flags</text>
+
+    <!-- 4 Path -->
+    <rect x="652" y="28" width="168" height="70" rx="6" fill="#f3f3f3" stroke="#bbb" stroke-width="1.5"/>
+    <text x="736" y="50" text-anchor="middle" font-size="13" font-weight="600">Path follower</text>
+    <text x="736" y="68" text-anchor="middle" font-size="10" fill="#555">advance Dijkstra waypoint</text>
+    <text x="736" y="82" text-anchor="middle" font-size="10" fill="#555">replan only on join/leave</text>
+
+    <!-- 5 Controller -->
+    <rect x="864" y="28" width="168" height="70" rx="6" fill="#f3f3f3" stroke="#bbb" stroke-width="1.5"/>
+    <text x="948" y="50" text-anchor="middle" font-size="13" font-weight="600">Controller</text>
+    <text x="948" y="68" text-anchor="middle" font-size="10" fill="#555">potential-game gradient</text>
+    <text x="948" y="82" text-anchor="middle" font-size="10" fill="#555">unicycle (v, ω)</text>
+
+    <!-- EKF -->
+    <rect x="440" y="188" width="168" height="70" rx="6" fill="#ececec" stroke="#bbb" stroke-width="1.5"/>
+    <text x="524" y="214" text-anchor="middle" font-size="13" font-weight="600">EKF</text>
+    <text x="524" y="232" text-anchor="middle" font-size="10" fill="#555">solo: landmarks only</text>
+    <text x="524" y="246" text-anchor="middle" font-size="10" fill="#555">swarm: landmarks + RR</text>
+
+    <!-- top arrows -->
+    <line x1="184" y1="63" x2="228" y2="63" stroke="#888" stroke-width="2" marker-end="url(#arr)"/>
+    <line x1="396" y1="63" x2="440" y2="63" stroke="#888" stroke-width="2" marker-end="url(#arr)"/>
+    <line x1="608" y1="63" x2="652" y2="63" stroke="#888" stroke-width="2" marker-end="url(#arr)"/>
+    <line x1="820" y1="63" x2="864" y2="63" stroke="#888" stroke-width="2" marker-end="url(#arr)"/>
+
+    <!-- controller down to EKF via motion -->
+    <polyline points="948,98 948,223 608,223" fill="none" stroke="#888" stroke-width="2" marker-end="url(#arr)"/>
+    <text x="790" y="214" text-anchor="middle" font-size="10" fill="#666">true motion + noisy v, heading</text>
+
+    <!-- EKF feedback -->
+    <polyline points="440,223 100,223 100,98" fill="none" stroke="#2a8f9f" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arrA)"/>
+    <text x="248" y="278" text-anchor="middle" font-size="10" fill="#2a8f9f" font-style="italic">feedback: x_hat, P used by obs, path, and controller (not GPS)</text>
+  </svg>
+
+  <h2>What the first flowchart got wrong</h2>
+  <p class="note">Your sketch (Robot State → Heuristic/RL → Planner → Controller, with EKF in the loop) is the right <em>shape</em>. These details in the code differ:</p>
+  <ol>
+    <li><b>Heuristic/RL does not plan or steer.</b> It only sets a cooperate/solo flag. Motion always uses the same gradient + unicycle controller.</li>
+    <li><b>Swarm manager sits between the decision and the path.</b> Join/leave/merge actually changes who shares an EKF. Missing that box makes it look like the policy talks to Dijkstra directly.</li>
+    <li><b>Dijkstra does not run every step.</b> It runs at init, and again only when a robot joins, leaves, merges, or splits. Each step just walks the existing waypoint list.</li>
+    <li><b>“Robot State” is the EKF belief, not true GPS pose.</b> Controller and planner use <code>get_pos(true=False)</code>.</li>
+  </ol>
+
+  <h2>Per-step order in code</h2>
+  <table>
+    <tr><th>#</th><th>What happens</th><th>Where</th></tr>
+    <tr><td>1</td><td>Build obs from EKF pose/cov + 64×64 ego image + 10-D vector</td><td><code>_get_obs</code> / <code>_get_vec_obs</code></td></tr>
+    <tr><td>2</td><td>RL: MAPPO outputs 0=COOPERATE or 1=SOLO, then sticky hysteresis. Heuristic baseline skips this and runs its own join/leave rules.</td><td><code>SwarmParallelEnv.step</code> or <code>_update_swarms_heuristic</code></td></tr>
+    <tr><td>3</td><td>Swarm manager: if cooperating and close, join/merge (creates shared EKF, then Dijkstra replan to mean goal). If solo flag, leave after a min stay (extract solo EKF, replan personal path).</td><td><code>_update_swarms_rl</code></td></tr>
+    <tr><td>4</td><td>Advance current Dijkstra waypoint if close enough; set tracking target <code>goals[i]</code></td><td>waypoint loop + <code>_assign_goal_from_waypoint</code></td></tr>
+    <tr><td>5</td><td>Potential-game gradient (goal + cohesion/collision inside swarm) → turn rate; unicycle <code>(v, ω)</code></td><td><code>compute_gradient</code>, <code>_motion_vw</code></td></tr>
+    <tr><td>6</td><td>True kinematics move <code>x_true</code>; noisy speed/heading measurements</td><td><code>step_physics</code></td></tr>
+    <tr><td>7</td><td>EKF predict + update. Solo = dead-reckon + landmarks. Swarm = centralized EKF with landmarks + robot–robot range/bearing</td><td><code>solo_landmark_update</code> / <code>CentralizedSwarmEKF</code></td></tr>
+  </table>
+
+  <h2>Heuristic vs RL (only this part differs)</h2>
+  <div class="grid">
+    <div class="card">
+      <h3>Heuristic baseline — <code>sim.step()</code></h3>
+      <p class="label">Join</p>
+      <p>True-range neighbors AND goal-direction alignment (<code>check_alignment</code>)</p>
+      <p class="label">Leave</p>
+      <p>After <code>min_frames_in_swarm</code> (100) if my goal dir vs swarm mean dir &lt; <code>stay_threshold</code> (0.55)</p>
+      <p class="label">Privileged?</p>
+      <p>Yes: uses true positions for proximity. Alignment uses EKF goal directions.</p>
+    </div>
+    <div class="card">
+      <h3>RL — <code>env.step(actions)</code></h3>
+      <p class="label">Inputs</p>
+      <p>64×64 ego image + 10-D vector: unc, goal dist/align, neighbor align, in-swarm, swarm-mean align, frames, neighbor count, progress</p>
+      <p class="label">Output</p>
+      <p>Binary coop/solo, held sticky (90 / 110 frames, shorter near goal)</p>
+      <p class="label">Then</p>
+      <p>Same swarm manager / Dijkstra / gradient / unicycle / EKF. Cooperating robots do <em>not</em> auto-leave on misalignment — only RL force_solo (or goal) peels them.</p>
+    </div>
+  </div>
+</body>
+</html>
