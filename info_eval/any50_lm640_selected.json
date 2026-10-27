@@ -1,0 +1,32 @@
+{
+ "tuned g0.85/0.70": {
+  "gj": 0.85,
+  "gs": 0.7,
+  "s_need": null,
+  "G_need": null,
+  "leave_noneed": false,
+  "rho": null,
+  "Lmin": null,
+  "pick": "align"
+ },
+ "best gate: g0.30/0.30": {
+  "gj": 0.3,
+  "gs": 0.3,
+  "s_need": null,
+  "G_need": null,
+  "leave_noneed": false,
+  "rho": null,
+  "Lmin": null,
+  "pick": "align"
+ },
+ "best info: g0.00/0.00 need_sig>=12 pick=sigma": {
+  "gj": 0.0,
+  "gs": 0.0,
+  "s_need": 12,
+  "G_need": null,
+  "leave_noneed": false,
+  "rho": null,
+  "Lmin": null,
+  "pick": "sigma"
+ }
+}

@@ -51,7 +51,19 @@ KNOWN = (
     "R_threat", "r_star", "d_min", "gamma_join", "gamma_stay", "eta_agile",
     "w_max_agile", "substeps", "sigma_omega_deg", "use_tez", "r_safe", "mu",
     "eps_A_deg", "max_steps", "model", "seed", "noise_seed",
+    "map", "consistent_ekf", "flows_n", "flows_spacing", "flows_scale",
 )
+
+# "Any-direction" map (2026-10-20): the random_100 layout from scale_eval.py
+# with 50 robots on a 0.71x arena (same robot density as 100 robots on the
+# full arena), landmarks every ~320 m, starts/goals in any direction. The map
+# is chosen by `seed`. Landmarks are generated, not taken from the editor.
+ANY50 = dict(layout_mode="random_100", n_robots=50,
+             arena_scale=float(np.sqrt(0.5)), landmark_spacing=320.0)
+# "Big map - traffic flows" (map="flows"): swarm_pettingzoo_env.make_flows_layout,
+# 3.6 x 2.4 km x flows_scale, flows_n robots on hub-to-hub flows (long, shared
+# routes), landmarks every ~flows_spacing m.
+GENERATED_MAPS = ("any50", "flows")
 
 
 def _default_params():
@@ -83,6 +95,14 @@ def _default_params():
         model=str(DEFAULT_MODEL),
         seed=43,
         noise_seed=7,
+        # "depot" = training layout (12 robots); "any50" = ANY50 above
+        map="depot",
+        flows_n=60,
+        flows_spacing=500.0,
+        flows_scale=1.0,
+        # Fixed EKF (centralized_ekf_gpt.CONSISTENT_EKF). Off = the filter
+        # v1-v20 were trained on; rrf_* policies were trained with it on.
+        consistent_ekf=False,
     )
 
 
@@ -146,6 +166,8 @@ def _snapshot(sim):
         mean_cov=float(np.mean([np.trace(sim.get_cov(i)) for i in range(sim.N)])),
         policy=_state["policy"],
         controller=_state["controller"],
+        map=str((_state.get("params") or {}).get("map", "depot")),
+        consistent_ekf=bool((_state.get("params") or {}).get("consistent_ekf", False)),
     )
 
 
@@ -193,6 +215,12 @@ def reset_sim(cfg: dict):
             p[k] = cfg[k]
     policy = str(cfg.get("policy", "heuristic"))
     controller = str(cfg.get("controller", "interactive_pg"))
+    map_mode = str(p.get("map", "depot"))
+    any50 = map_mode == "any50"
+    flows = map_mode == "flows"
+    generated = map_mode in GENERATED_MAPS
+    import centralized_ekf_gpt as _ekf
+    _ekf.CONSISTENT_EKF = bool(p.get("consistent_ekf", False))
     threats = [np.asarray(t, dtype=float) for t in cfg.get("threats", [])]
 
     _apply_pg_module_params(p, controller)
@@ -232,11 +260,23 @@ def reset_sim(cfg: dict):
     kw = depot1_kwargs(
         int(p["seed"]), float(p["dt"]), float(p["sense_radius"]),
         64, 96, int(p["max_steps"]), max_unc, 0.8,
-        layout_mode="fixed", reward_mode="evalmatch", fixed_horizon=True,
+        layout_mode=(ANY50["layout_mode"] if any50 else "flows" if flows else "fixed"),
+        reward_mode="evalmatch", fixed_horizon=True,
         controller_mode="interactive_pg", action_hold="none",
         landmark_spacing=320.0, progress_coef=0.01, switch_penalty=1.0,
         actor_vec=actor_vec,
     )
+    if any50:
+        kw["n_robots"] = ANY50["n_robots"]
+        kw["arena_scale"] = ANY50["arena_scale"]
+        kw["landmark_spacing"] = ANY50["landmark_spacing"]
+    if flows:
+        kw["n_robots"] = int(np.clip(int(p["flows_n"]), 10, 300))
+        kw["arena_scale"] = float(np.clip(float(p["flows_scale"]), 0.5, 3.0))
+        kw["landmark_spacing"] = float(np.clip(float(p["flows_spacing"]), 150.0, 2000.0))
+    if generated:
+        # As in scale_eval.py / training: a robot is retired once it arrives.
+        kw["stop_cov_at_arrival"] = policy == "rl"
     kw["record_history"] = False
     kw["controller_mode"] = controller
     kw["threats"] = threats
@@ -247,9 +287,11 @@ def reset_sim(cfg: dict):
     if mlp_only:
         kw["obs_kind"] = "vector"
     # Editable landmarks (UI / randomize). Fall back to last stored set.
-    if "landmarks" in cfg and cfg["landmarks"] is not None:
+    # Not in any50 mode: that map generates its own landmarks, and the
+    # depot set is kept untouched for when the toggle is switched off.
+    if not generated and "landmarks" in cfg and cfg["landmarks"] is not None:
         _state["landmarks"] = [list(map(float, p)) for p in cfg["landmarks"]]
-    if _state["landmarks"] is not None:
+    if not generated and _state["landmarks"] is not None:
         kw["landmark_list"] = [
             np.asarray(p, dtype=float) for p in _state["landmarks"]]
         kw["num_landmarks"] = len(kw["landmark_list"])
@@ -295,9 +337,10 @@ def reset_sim(cfg: dict):
     _state["params"] = p
     _state["t"] = 0
     _state["error"] = None
-    # Keep editable landmark list in sync with the live sim
-    _state["landmarks"] = [
-        [float(p[0]), float(p[1])] for p in env.sim.landmarks]
+    # Keep editable landmark list in sync with the live sim (depot map only)
+    if not generated:
+        _state["landmarks"] = [
+            [float(p[0]), float(p[1])] for p in env.sim.landmarks]
     out = _snapshot(env.sim)
     out["layout"] = _layout_from_sim(env.sim)
     return out
@@ -305,6 +348,9 @@ def reset_sim(cfg: dict):
 
 def set_landmarks(landmarks_list, soft=False):
     """Store landmarks. soft=True only updates the list (call reset after)."""
+    if str((_state.get("params") or {}).get("map", "depot")) in GENERATED_MAPS:
+        raise ValueError("This map generates its own landmarks; switch to the "
+                         "depot map to edit or randomize landmarks.")
     lms = [list(map(float, p)) for p in landmarks_list]
     if len(lms) < 1:
         raise ValueError("need at least one landmark")
@@ -374,48 +420,145 @@ def update_live_params(patch: dict):
     return dict(ok=True, params=p)
 
 
+def _advance_one():
+    """Advance the live episode by one step. Returns False if it is over."""
+    env = _state["env"]
+    sim = env.sim
+    if all(sim.goal_reached):
+        return False
+    policy = _state["policy"]
+    actor = _state["actor"]
+    if policy == "rl" and actor is not None:
+        if not env.agents:
+            return False
+        obs = _state["obs"]
+        ags = list(env.agents)
+        mlp_only = bool(_state.get("mlp_only"))
+        if mlp_only:
+            vecs = np.stack([obs[a] for a in ags]).astype(np.float32)
+        else:
+            vecs = np.stack([obs[a]["vec"] for a in ags]).astype(np.float32)
+        with torch.no_grad():
+            if mlp_only:
+                probs = actor(torch.as_tensor(vecs)).probs
+            else:
+                imgs = np.stack([obs[a]["image"] for a in ags])
+                probs = actor(
+                    torch.as_tensor(imgs, dtype=torch.float32),
+                    torch.as_tensor(vecs),
+                ).probs
+            am = torch.argmax(probs, dim=-1).cpu().numpy()
+        acts = {a: int(v) for a, v in zip(ags, am)}
+        obs, _, _, _, _ = env.step(acts)
+        _state["obs"] = obs
+    else:
+        # Full heuristic potential-game step (join/leave + steering)
+        sim.step()
+        env.current_step += 1
+    _state["t"] += 1
+    return True
+
+
 def step_sim(n_steps=1):
     env = _state["env"]
     if env is None:
         raise RuntimeError("call /api/reset first")
     n_steps = max(1, min(int(n_steps), 20))
-    policy = _state["policy"]
-    actor = _state["actor"]
-    obs = _state["obs"]
-
     for _ in range(n_steps):
-        sim = env.sim
-        if all(sim.goal_reached):
+        if not _advance_one():
             break
-        if policy == "rl" and actor is not None:
-            if not env.agents:
-                break
-            ags = list(env.agents)
-            mlp_only = bool(_state.get("mlp_only"))
-            if mlp_only:
-                vecs = np.stack([obs[a] for a in ags]).astype(np.float32)
-            else:
-                vecs = np.stack([obs[a]["vec"] for a in ags]).astype(np.float32)
-            with torch.no_grad():
-                if mlp_only:
-                    probs = actor(torch.as_tensor(vecs)).probs
-                else:
-                    imgs = np.stack([obs[a]["image"] for a in ags])
-                    probs = actor(
-                        torch.as_tensor(imgs, dtype=torch.float32),
-                        torch.as_tensor(vecs),
-                    ).probs
-                am = torch.argmax(probs, dim=-1).cpu().numpy()
-            acts = {a: int(v) for a, v in zip(ags, am)}
-            obs, _, _, _, _ = env.step(acts)
-            _state["obs"] = obs
-        else:
-            # Full heuristic potential-game step (join/leave + steering)
-            sim.step()
-            env.current_step += 1
-        _state["t"] += 1
-
     return _snapshot(env.sim)
+
+
+# ---------------------------------------------------------------------------
+# Precompute ("fast replay") mode: run the whole episode on the server in a
+# background thread, record a compact frame per step, and let the page play
+# the frames back smoothly. No HTTP round trip or redraw per simulated step.
+# Frame layout: s = [t, n_swarms, goals, joins, leaves, mean_cov],
+# a = per robot [x, y, x_hat, y_hat, theta, swarm_id(-1 = solo),
+#                goal_reached, P00, P01, P11] flattened.
+# ---------------------------------------------------------------------------
+_pre = {"running": False, "cancel": False, "t": 0, "max_steps": 0,
+        "goals": 0, "n": 0, "error": None, "frames": None, "job": 0,
+        "done_reason": None, "sec": 0.0}
+A_FIELDS = 10
+
+
+def _compact_frame(sim):
+    N = sim.N
+    p_hat = sim.get_pos(true=False)
+    a = np.empty((N, A_FIELDS), dtype=float)
+    covs = np.empty(N)
+    for i in range(N):
+        P = np.asarray(sim.get_cov(i), dtype=float)
+        sid = sim.swarm_ids[i]
+        a[i] = (sim.x_true[i, 0], sim.x_true[i, 1], p_hat[i, 0], p_hat[i, 1],
+                sim.phi_true[i], -1 if sid is None else int(sid),
+                1.0 if sim.goal_reached[i] else 0.0, P[0, 0], P[0, 1], P[1, 1])
+        covs[i] = P[0, 0] + P[1, 1]
+    a[:, :4] = np.round(a[:, :4], 2)
+    a[:, 4] = np.round(a[:, 4], 4)
+    a[:, 7:] = np.round(a[:, 7:], 3)
+    return dict(
+        s=[int(_state["t"]), len(sim.swarms), int(sum(sim.goal_reached)),
+           int(sim.join_events), int(sim.leave_events),
+           round(float(covs.mean()), 2)],
+        a=a.ravel().tolist())
+
+
+def _precompute_worker(job, max_steps):
+    import time as _time
+    t0 = _time.time()
+    reason = "max_steps"
+    try:
+        with _lock:
+            env = _state["env"]
+            frames = [_compact_frame(env.sim)]
+            while _state["t"] < max_steps:
+                if _pre["cancel"] or _pre["job"] != job:
+                    reason = "cancelled"
+                    break
+                if not _advance_one():
+                    reason = "all_arrived"
+                    break
+                frames.append(_compact_frame(env.sim))
+                _pre["t"] = _state["t"]
+                _pre["goals"] = int(sum(env.sim.goal_reached))
+        if _pre["job"] == job:
+            _pre["frames"] = frames
+            _pre["done_reason"] = reason
+    except Exception as e:  # surfaced through /api/precompute_status
+        _pre["error"] = f"{e}\n{traceback.format_exc()}"
+    finally:
+        if _pre["job"] == job:
+            _pre["running"] = False
+            _pre["sec"] = round(_time.time() - t0, 1)
+
+
+def precompute_start(data):
+    """Called with _lock held. Starts from the current (normally just reset) state."""
+    env = _state["env"]
+    if env is None:
+        raise RuntimeError("call /api/reset first")
+    p = _state["params"] or {}
+    max_steps = int(data.get("max_steps") or p.get("max_steps", 5000))
+    max_steps = int(np.clip(max_steps, 1, 20000))
+    _pre.update(running=True, cancel=False, t=_state["t"], max_steps=max_steps,
+                goals=int(sum(env.sim.goal_reached)), n=int(env.sim.N),
+                error=None, frames=None, done_reason=None, sec=0.0,
+                job=_pre["job"] + 1)
+    th = threading.Thread(target=_precompute_worker,
+                          args=(_pre["job"], max_steps), daemon=True)
+    th.start()
+    return precompute_status()
+
+
+def precompute_status():
+    out = {k: _pre[k] for k in ("running", "t", "max_steps", "goals", "n",
+                                "error", "done_reason", "sec", "job")}
+    out["ready"] = _pre["frames"] is not None
+    out["n_frames"] = 0 if _pre["frames"] is None else len(_pre["frames"])
+    return out
 
 
 def randomize_conic_landmarks(spacing=320.0, jitter_ratio=0.30, seed=None,
@@ -466,7 +609,7 @@ class Handler(SimpleHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         msg = args[0] if args else ""
-        if isinstance(msg, str) and "/api/step" in msg:
+        if isinstance(msg, str) and ("/api/step" in msg or "/api/precompute_status" in msg):
             return
         super().log_message(fmt, *args)
 
@@ -510,6 +653,23 @@ class Handler(SimpleHTTPRequestHandler):
                 else:
                     self._json(200, _snapshot(_state["env"].sim))
             return
+        if path == "/api/precompute_status":
+            self._json(200, precompute_status())
+            return
+        if path == "/api/precompute_cancel":
+            _pre["cancel"] = True
+            self._json(200, precompute_status())
+            return
+        if path == "/api/precompute_result":
+            fr = _pre["frames"]
+            if fr is None:
+                self._json(400, {"error": "no precomputed episode"})
+            else:
+                sim = _state["env"].sim
+                self._json(200, {"frames": fr, "n": int(sim.N), "dt": float(sim.dt),
+                                 "fields": A_FIELDS, "done_reason": _pre["done_reason"],
+                                 "sec": _pre["sec"], "policy": _state["policy"]})
+            return
         if path == "/api/defaults":
             self._json(200, _default_params())
             return
@@ -522,9 +682,13 @@ class Handler(SimpleHTTPRequestHandler):
         except Exception:
             self._json(400, {"error": "bad json"})
             return
+        if path in ("/api/reset", "/api/step", "/api/precompute"):
+            _pre["cancel"] = True          # a running replay job yields the lock
         try:
             with _lock:
-                if path == "/api/reset":
+                if path == "/api/precompute":
+                    self._json(200, precompute_start(data))
+                elif path == "/api/reset":
                     self._json(200, reset_sim(data))
                 elif path == "/api/step":
                     self._json(200, step_sim(data.get("n_steps", 1)))

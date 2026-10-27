@@ -55,6 +55,16 @@ from typing import Optional, Dict, Any, List, Tuple
 _COV_DELTA_CAP = 0.25
 
 
+# 2026-10-19 v3 actor vector / set-critic block sizes.
+V3_DIM = 16
+V3_NAMES = ("log_unc", "goal_dist_km", "goal_align", "nbr_align", "goal_vs_nbr",
+            "in_swarm", "swarm_mean_align", "frames_norm", "n_nbrs", "progress",
+            "arrived", "swarm_size", "swarm_head_vs_goal", "route_first_lm",
+            "route_max_gap", "route_n_lm")
+CRITIC_OWN_DIM = V3_DIM + 3
+CRITIC_OTHER_DIM = 13
+
+
 def _separated_ys(rng, n: int, y_lim: float = 520.0, min_gap: float = 180.0) -> List[float]:
     """Sample `n` Y-centers that stay at least `min_gap` apart."""
     ys: List[float] = []
@@ -224,7 +234,7 @@ def make_group_layout(rng, n: int = 12, n_groups: int = 3, landmark_spacing: flo
     return regions, lms
 
 
-def make_conic_layout(rng, n: int = 12, landmark_spacing: float = 320.0):
+def make_conic_layout(rng, n: int = 12, landmark_spacing: float = 320.0, no_landmarks: bool = False):
     """Single depot, goals fanned across the far edge, conic landmark corridor.
 
     Everything the critic image could memorize is resampled per episode: the
@@ -253,12 +263,314 @@ def make_conic_layout(rng, n: int = 12, landmark_spacing: float = 320.0):
                 lms.append(np.array([x + rng.uniform(-20.0, 20.0),
                                      y + rng.uniform(-20.0, 20.0)]))
 
+    if no_landmarks:
+        lms = []  # generated above (same rng draws as conic), discarded: paired starts/goals
     sh = float(rng.uniform(40.0, 80.0))
     yc = float(rng.uniform(-1.0, 1.0)) * max(0.0, yh0 - sh)
     gh = float(rng.uniform(420.0, 620.0))
     sx0 = float(rng.uniform(-555.0, -495.0))
-    regions = [(((sx0, sx0 + 50.0), (yc - sh, yc + sh)),
-                ((950.0, 1050.0), (-gh, gh)))]
+    # Stratified goal-Y spread (2026-10-19, user request: "spread out the
+    # final goal more in y"). Previously this returned ONE region, so
+    # DynamicSwarmRL drew all n exact goals i.i.d. U(-gh, gh) and they
+    # clustered near the centre (seed 9101: several goals within ~15 m in y).
+    # Now: divide (-gh, gh) into n equal bands, draw one goal centre per
+    # band, shuffle the band->robot assignment, and return n per-robot
+    # regions (DynamicSwarmRL contiguous assignment: robot i -> region i,
+    # exactly as random_encounter). Each goal box keeps x U(950, 1050) and
+    # is +-25 m in y around its stratified centre (clipped to (-gh, gh)),
+    # so exact goals still jitter but sorted goal-Y gaps stay ~band width
+    # (2*gh/n, ~78-103 m) instead of collapsing. The start box is the
+    # identical shared depot box in every region, so start sampling is
+    # unchanged in distribution. conic_nolm is paired automatically: it
+    # calls this same function and only discards landmarks (above).
+    # gh is deliberately NOT widened beyond U(420, 620): yh1 (cone
+    # half-height at the goal edge) can be as low as 540 and the nominal
+    # arena is y in [-520, 520] (see make_random_100_layout), so goals at
+    # +-620 are already at/past the landmark-cone edge in some episodes;
+    # widening to e.g. +-700 would strand more goals outside landmark
+    # coverage. Spread is achieved by stratification over the full
+    # existing fan, not by a wider fan.
+    n = max(1, int(n))
+    edges = np.linspace(-gh, gh, n + 1)
+    centres_y = rng.uniform(edges[:-1], edges[1:])
+    rng.shuffle(centres_y)
+    start_box = ((sx0, sx0 + 50.0), (yc - sh, yc + sh))
+    regions = []
+    for cy in centres_y:
+        cy = float(cy)
+        gy0 = max(-gh, cy - 25.0)
+        gy1 = min(gh, cy + 25.0)
+        regions.append((start_box, ((950.0, 1050.0), (gy0, gy1))))
+    return regions, lms
+
+
+
+def make_random_encounter_layout(rng, n: int = 12, landmark_spacing: float = 320.0):
+    """Encounter-rich random starts/goals: shared-cab routes through mid-arena.
+
+    One small start box and one small goal box *per robot* (n regions for n
+    robots, so DynamicSwarmRL's contiguous cluster assignment gives every
+    robot its own route and nobody starts inside a depot blob). Half the
+    routes run west->east, half east->west. Goal Y is drawn per route as:
+      * crossing (55%): goal_y ~= -start_y, so the straight start->goal line
+        passes near the arena centre (~x=240, y~0) -- a natural chokepoint
+        where same-direction robots converge mid-route, can share a swarm
+        for the central leg, then diverge to their own goals;
+      * parallel (25%): goal_y ~= start_y (a lane that stays in its band);
+      * shuffled (20%): goal_y = another route's start band.
+    Opposite-direction robots also meet at the centre, but their goal
+    directions are opposed, so the heuristic gamma_join gate (and, ideally,
+    a learned policy) should refuse those joins -- they are the negative
+    examples. Start Y bands are stratified (>=~70 m apart, vs sense_radius
+    50 m in current runs) so encounters happen en route, not at t=0.
+    Start-goal distance is ~1450-1600 m for every robot (arena width), well
+    inside the 600-step budget at v_cmd=5 m/s (~300 steps straight-line,
+    ~340-600 observed on conic), and no robot starts near its goal.
+    Landmarks: landmarks_along_clusters over the 12 route corridors (the
+    same helper the cluster/group layouts use), so every route keeps the
+    nav/EKF landmark coverage it would have had as a cluster corridor.
+    """
+    n = max(2, int(n))
+    ys = np.linspace(-460.0, 460.0, n) + rng.uniform(-12.0, 12.0, n)
+    rng.shuffle(ys)
+    dirs = [True] * (n // 2) + [False] * (n - n // 2)  # True = west->east
+    rng.shuffle(dirs)
+    regions = []
+    for i in range(n):
+        y_s = float(np.clip(ys[i], -520.0, 520.0))
+        u = float(rng.random())
+        if u < 0.55:
+            y_g = -y_s + float(rng.uniform(-120.0, 120.0))
+        elif u < 0.80:
+            y_g = y_s + float(rng.uniform(-100.0, 100.0))
+        else:
+            y_g = float(ys[int(rng.integers(0, n))]) + float(rng.uniform(-80.0, 80.0))
+        y_g = float(np.clip(y_g, -560.0, 560.0))
+        sh = float(rng.uniform(16.0, 26.0))   # start half-height: tight, solo
+        gh = float(rng.uniform(35.0, 60.0))   # goal half-height
+        if dirs[i]:
+            start = ((-555.0, -505.0), (y_s - sh, y_s + sh))
+            goal = ((950.0, 1050.0), (y_g - gh, y_g + gh))
+        else:
+            start = ((950.0, 1000.0), (y_s - sh, y_s + sh))
+            goal = ((-555.0, -455.0), (y_g - gh, y_g + gh))
+        regions.append((start, goal))
+    lms = landmarks_along_clusters(
+        regions, rng, spacing=float(rng.uniform(0.85, 1.15) * landmark_spacing))
+    return regions, lms
+
+
+# "mixed" layout (2026-10-23): every episode is one of three map types, so a
+# single policy has to learn when to swarm in each. Drawn from the episode
+# seed on its own stream, so a pinned eval seed always gives the same map.
+MIXED_SUBS = ("random_encounter", "random_100", "flows")
+MIXED_P = (0.35, 0.35, 0.30)
+
+
+def mixed_episode_params(seed):
+    """Map type, arena scale, landmark spacing and horizon for one episode."""
+    r = np.random.default_rng(int(seed) + 104729)
+    sub = MIXED_SUBS[int(r.choice(len(MIXED_SUBS), p=MIXED_P))]
+    if sub == "flows":            # long shared routes, 1.5-4.5 km trips
+        S = float(r.uniform(1.0, 1.5))
+        sp = float(r.uniform(450.0, 1200.0))
+        H = int(round(1100 * S))   # tuned heuristic: max arrival ~830 s at S=1.2
+    elif sub == "random_100":     # any direction
+        S = float(np.sqrt(0.5))
+        sp = float(r.uniform(320.0, 1200.0))
+        H = 700
+    else:                          # east-west random encounters
+        S = 1.0
+        sp = float(r.uniform(320.0, 1200.0))
+        H = 700
+    return dict(sub=sub, arena_scale=S, landmark_spacing=sp, max_steps=H)
+
+
+def make_random_100_layout(rng, n: int = 100, landmark_spacing: float = 320.0, no_landmarks: bool = False,
+                           arena_scale: float = 1.0):
+    """Fully random starts/goals in ANY direction, for large teams (default 100).
+
+    Design (arena kept identical to the 12-robot layouts so controller /
+    observation normalisation is unchanged):
+      * Arena: x in [-540, 1040], y in [-520, 520] (1580 x 1040 m, diag 1890 m).
+        Density: 100 robots / 1.64e6 m^2 -> mean uniform neighbour count
+        within sense_radius=50 m is pi*50^2*99/area ~= 0.47/robot at t=0 if
+        starts were uniform; Poisson start separation removes even that, so
+        encounters are created by *crossing routes*, not initial crowding.
+        Shrinking the arena would raise encounter rate but also gridlock /
+        giant-swarm EKF size; keeping it gives sparse, decision-relevant
+        encounters (like the 12-robot case, swarmable fraction is measured,
+        not assumed, by the smoke/comparison scripts).
+      * Starts: rejection (Poisson-disk-like) uniform points, pairwise
+        >= 55 m apart (> sense_radius 50, so 0 pairs in range at t=0 and
+        nobody starts in a swarm, exactly as random_encounter guarantees).
+      * Goals: uniform points, pairwise >= 35 m apart, >= 55 m from every
+        start, and own start->goal distance >= 650 m. The distance floor
+        removes start-at-goal / trivially short trips (unconditional mean
+        random-pair distance in this box is ~750 m, so 650 m is a floor,
+        not a filter that forces only cross-arena trips: any heading --
+        N/S/E/W/diagonal -- is still possible). At v_cmd=5 m/s a 650-1890 m
+        trip is 130-380 straight-line steps, inside a 600-step horizon
+        even with landmark-waypoint detours.
+      * One point-sized region per robot (n regions for n robots): the
+        sim's contiguous cluster assignment then gives robot i exactly
+        region i, so the sampled points are the exact starts/goals.
+      * Landmarks: ONE uniform field, generate_conic_landmarks with
+        yhalf_start == yhalf_end == 520 (a rectangle, not a cone) at
+        spacing ~landmark_spacing (jittered 0.85-1.15x) -> ~25-35
+        landmarks, comparable to conic (26). Deliberately NOT
+        landmarks_along_clusters over 100 corridors: that would create
+        ~500-1000 landmarks, making Dijkstra path planning at reset
+        O(robots * landmarks^2) and every solo EKF landmark scan
+        O(landmarks) per robot per step, for no coverage benefit --
+        landmark_sense is only 60 m, so the field is sparse by design
+        in every existing layout.
+      * Fallback: each point keeps the best candidate seen if the strict
+        constraints are not met in 4000 draws (deterministic in rng), so
+        reset can never hang; the smoke script reports the realised
+        minima so a relaxed sample would be visible, not silent.
+    """
+    from dynamic_swarm_rl import generate_conic_landmarks
+    n = max(2, int(n))
+    # arena_scale (2026-10-20): scale the arena and the minimum trip length by
+    # S; landmark SPACING is unchanged, so a bigger map has more landmarks at
+    # the same density. S=1 reproduces the original layout exactly.
+    S = float(arena_scale)
+    x_lo, x_hi, y_lo, y_hi = -540.0 * S, 1040.0 * S, -520.0 * S, 520.0 * S
+    min_start_sep, min_goal_sep = 55.0, 35.0
+    min_goal_from_start, min_trip = 55.0, 650.0 * S
+
+    def _sample(existing, min_sep, extra_pts=None, extra_min=0.0, own=None):
+        best, best_score = None, -1.0
+        for _ in range(4000):
+            cand = np.array([rng.uniform(x_lo, x_hi), rng.uniform(y_lo, y_hi)])
+            d_own = float(np.linalg.norm(cand - own)) if own is not None else 1e9
+            if own is not None and d_own < min_trip:
+                score = d_own - min_trip
+                if score > best_score:
+                    best, best_score = cand, score
+                continue
+            d_min = min([float(np.linalg.norm(cand - q)) for q in existing],
+                        default=1e9)
+            d_extra = min([float(np.linalg.norm(cand - q)) for q in (extra_pts or [])],
+                          default=1e9)
+            if d_min >= min_sep and d_extra >= extra_min:
+                return cand
+            score = min(d_min - min_sep, d_extra - extra_min)
+            if score > best_score:
+                best, best_score = cand, score
+        return best
+
+    starts = []
+    for _ in range(n):
+        starts.append(_sample(starts, min_start_sep))
+    goals = []
+    for i in range(n):
+        goals.append(_sample(goals, min_goal_sep, extra_pts=starts,
+                             extra_min=min_goal_from_start, own=starts[i]))
+    regions = [(((float(s[0]), float(s[0])), (float(s[1]), float(s[1]))),
+                ((float(g[0]), float(g[0])), (float(g[1]), float(g[1]))))
+               for s, g in zip(starts, goals)]
+    # no_landmarks: starts/goals sampled identically (landmarks are drawn
+    # last, so skipping them does not shift the map); empty list -> Dijkstra
+    # falls back to direct [start, goal] paths and EKF landmark updates are
+    # no-ops (solo = pure dead reckoning, swarm = robot-robot only).
+    if no_landmarks:
+        lms = []
+    else:
+        lms = generate_conic_landmarks(
+            x_start=-540.0 * S, x_end=1040.0 * S, yhalf_start=520.0 * S, yhalf_end=520.0 * S,
+            spacing=float(rng.uniform(0.85, 1.15) * landmark_spacing),
+            rng=rng, jitter_ratio=0.28)
+    return regions, lms
+
+
+def make_flows_layout(rng, n: int = 60, landmark_spacing: float = 500.0,
+                      arena_scale: float = 1.0, background_frac: float = 0.2):
+    """Big map with traffic flows between hubs (2026-10-20, interactive sim).
+
+    Built for swarming opportunities on long routes:
+      * Arena 3.6 x 2.4 km (x in [-1800, 1800] m, y in [-1200, 1200] m), times
+        arena_scale. 4-8 hubs, >= 900 m apart, 250 m from the edges.
+      * Flows: ~n/7 (origin hub, destination hub) pairs with the hubs >= 1.2 km
+        apart. (1 - background_frac) of the robots pick a flow, so:
+          - same flow           -> shared long route (obvious swarm),
+          - same origin only    -> shared first leg, then a peel decision,
+          - same destination    -> converging routes (a join decision),
+          - crossing flows      -> encounters that should be refused.
+      * The rest is background traffic: a random hub to a random point >= 1.2 km
+        away, in any direction.
+      * Starts lie within 220 m of the origin hub, >= 55 m apart (more than the
+        50 m sense radius, so nobody starts in a swarm); goals within 150 m of
+        the destination, >= 35 m apart.
+      * Landmarks: a uniform field over the whole arena at ~landmark_spacing.
+    One point-sized region per robot, as in make_random_100_layout.
+    """
+    from dynamic_swarm_rl import generate_conic_landmarks
+    S = float(arena_scale)
+    Lx, Ly = 1800.0 * S, 1200.0 * S
+    n = max(2, int(n))
+    K = int(np.clip(round(n / 12), 4, 8))
+    hubs = []
+    for _ in range(K):
+        best, best_d = None, -1.0
+        for _try in range(500):
+            c = np.array([rng.uniform(-Lx + 250, Lx - 250), rng.uniform(-Ly + 250, Ly - 250)])
+            d = min([float(np.linalg.norm(c - h)) for h in hubs], default=1e9)
+            if d >= 900.0 * S:
+                best = c; break
+            if d > best_d:
+                best, best_d = c, d
+        hubs.append(best)
+    min_trip = 1200.0 * S
+    pairs = [(a, b) for a in range(K) for b in range(K)
+             if a != b and np.linalg.norm(hubs[a] - hubs[b]) >= min_trip]
+    if not pairs:
+        pairs = [(a, b) for a in range(K) for b in range(K) if a != b]
+    F = int(np.clip(round(n / 7), 3, len(pairs)))
+    flows = [pairs[i] for i in rng.choice(len(pairs), size=F, replace=False)]
+
+    def _near(center, radius, existing, min_sep, avoid=(), avoid_sep=0.0):
+        best, best_score = None, -1e9
+        for _try in range(600):
+            r = radius * np.sqrt(rng.uniform()); a = rng.uniform(0, 2 * np.pi)
+            c = center + r * np.array([np.cos(a), np.sin(a)])
+            c = np.clip(c, [-Lx, -Ly], [Lx, Ly])
+            d1 = min([float(np.linalg.norm(c - q)) for q in existing], default=1e9)
+            d2 = min([float(np.linalg.norm(c - q)) for q in avoid], default=1e9)
+            score = min(d1 - min_sep, d2 - avoid_sep)
+            if score >= 0:
+                return c
+            if score > best_score:
+                best, best_score = c, score
+        return best
+
+    starts, goals = [], []
+    for i in range(n):
+        if rng.uniform() >= background_frac:
+            o, d = flows[int(rng.integers(len(flows)))]
+            starts.append(_near(hubs[o], 220.0, starts, 55.0))
+            goals.append(_near(hubs[d], 150.0, goals, 35.0, starts, 55.0))
+        else:
+            o = int(rng.integers(K))
+            s_ = _near(hubs[o], 220.0, starts, 55.0); starts.append(s_)
+            g_best, g_score = None, -1e9
+            for _try in range(600):
+                g = np.array([rng.uniform(-Lx, Lx), rng.uniform(-Ly, Ly)])
+                dg = min([float(np.linalg.norm(g - q)) for q in goals], default=1e9)
+                score = min(float(np.linalg.norm(g - s_)) - min_trip, dg - 35.0)
+                if score >= 0:
+                    g_best = g; break
+                if score > g_score:
+                    g_best, g_score = g, score
+            goals.append(g_best)
+    regions = [(((float(s_[0]), float(s_[0])), (float(s_[1]), float(s_[1]))),
+                ((float(g[0]), float(g[0])), (float(g[1]), float(g[1]))))
+               for s_, g in zip(starts, goals)]
+    lms = generate_conic_landmarks(
+        x_start=-Lx, x_end=Lx, yhalf_start=Ly, yhalf_end=Ly,
+        spacing=float(rng.uniform(0.85, 1.15) * landmark_spacing),
+        rng=rng, jitter_ratio=0.28)
     return regions, lms
 
 
@@ -409,6 +721,25 @@ class SwarmParallelEnv(ParallelEnv):
         # paying it once it leaves (it receives no further rewards), the
         # remaining robots keep paying time_penalty/N until all arrive.
         stop_cov_at_arrival: bool = False,
+        # 2026-10-19 ablation (A/B/C):
+        # critic_kind "rolled" = v16 global 12x12 vector; "set" = egocentric
+        # per-agent own block + one block per other robot (critic_obs()).
+        critic_kind: str = "rolled",
+        # Steps between re-plans of the hypothetical solo route that feeds the
+        # v3 route features (also re-planned on any membership change).
+        route_refresh: int = 10,
+        # reward_mode "phys": per-robot reward in physical units, independent
+        # of team size and horizon:  r = -c_time*dt - c_cov*tr(P_own)*dt
+        # - c_switch*[real join/leave];  no goal term; zero after arrival.
+        c_time: float = 0.4,
+        c_cov: float = 1.0 / 630.0,
+        c_switch: float = 0.2,
+        # (lo, hi): draw this episode's landmark spacing uniformly from the
+        # range (from the layout seed, so pinned eval maps stay fixed).
+        landmark_spacing_range: Optional[tuple] = None,
+        # random_100 layouts only: scale the arena (and min trip) by this
+        # factor at fixed landmark spacing. 1.0 = original arena.
+        arena_scale: float = 1.0,
         **sim_kwargs,
     ):
         super().__init__()
@@ -453,6 +784,16 @@ class SwarmParallelEnv(ParallelEnv):
         self.max_landmarks = int(max_landmarks) if max_landmarks else None
         self.lite_info = bool(lite_info)
         self.stop_cov_at_arrival = bool(stop_cov_at_arrival)
+        self.critic_kind = str(critic_kind)
+        self.route_refresh = max(1, int(route_refresh))
+        self.c_time = float(c_time)
+        self.c_cov = float(c_cov)
+        self.c_switch = float(c_switch)
+        self._route_cache = {}
+        self.landmark_spacing_range = (tuple(float(x) for x in landmark_spacing_range)
+                                       if landmark_spacing_range else None)
+        self.episode_landmark_spacing = None
+        self.arena_scale = float(arena_scale)
         self._base_cluster_regions = sim_kwargs.get("cluster_regions")
         self._base_landmark_list = sim_kwargs.get("landmark_list")
 
@@ -515,7 +856,9 @@ class SwarmParallelEnv(ParallelEnv):
             # nearest_swarm_align, personal_vs_swarm_goal_align, in_swarm,
             # swarm_mean_align, frames_in_swarm_norm, n_neighbors_norm, progress)
             self._obs_space = spaces.Box(
-                low=-1.0, high=2.0, shape=(12,), dtype=np.float32,
+                low=-1.0, high=3.0,
+                shape=(V3_DIM if str(actor_vec) == "v3" else 12,),
+                dtype=np.float32,
             )
             state_dim = n_robots * 12
             self.state_space = spaces.Box(
@@ -585,7 +928,7 @@ class SwarmParallelEnv(ParallelEnv):
     def reset(self, seed: Optional[int] = None, options: Optional[Dict[str, Any]] = None):
         effective_seed = seed if seed is not None else self._seed
         layout_resample = self.domain_randomize or self.layout_mode in (
-            "jitter", "random", "spread", "mix", "conic")
+            "jitter", "random", "spread", "mix", "conic", "conic_nolm", "random_encounter", "random_100", "random_100_nolm", "flows", "mixed")
         if effective_seed is None or layout_resample or self.resample_seed:
             # Fresh pose (and optionally layout) each episode
             if seed is None:
@@ -595,6 +938,7 @@ class SwarmParallelEnv(ParallelEnv):
             self._sample_layout(int(effective_seed))
 
         self._create_simulation(effective_seed)
+        self._route_cache = {}
         self.current_step = 0
         self._prev_actions = np.zeros(self.n_robots, dtype=np.int32)
         self._prev_cov_trace = [0.0] * self.n_robots
@@ -633,28 +977,64 @@ class SwarmParallelEnv(ParallelEnv):
     def _sample_layout(self, seed: int):
         """Randomize start/goal clusters and the landmark field for this episode."""
         rng = np.random.default_rng(seed)
+        if self.landmark_spacing_range:
+            lo, hi = self.landmark_spacing_range
+            # separate stream: does not shift any existing layout draws
+            self.landmark_spacing = float(np.random.default_rng(int(seed) + 7919).uniform(lo, hi))
+        self.episode_landmark_spacing = float(self.landmark_spacing)
 
-        if self.layout_mode in ("jitter", "random", "spread", "mix", "conic"):
-            if self.layout_mode == "conic":
+        mode = self.layout_mode
+        if mode == "mixed":
+            # One episode = one map type, drawn from the seed (deterministic,
+            # so pinned eval maps stay fixed). See mixed_episode_params.
+            mp = mixed_episode_params(seed)
+            mode = mp["sub"]
+            self.landmark_spacing = mp["landmark_spacing"]
+            self.arena_scale = mp["arena_scale"]
+            self.max_steps = mp["max_steps"]
+            self.episode_landmark_spacing = float(self.landmark_spacing)
+        self.episode_layout = mode
+        if mode in ("jitter", "random", "spread", "mix", "conic", "conic_nolm", "random_encounter", "random_100", "random_100_nolm", "flows"):
+            if mode in ("conic", "conic_nolm"):
                 regions, lms = make_conic_layout(
+                    rng, n=self.n_robots, landmark_spacing=self.landmark_spacing,
+                    no_landmarks=(mode == "conic_nolm"))
+            elif mode == "random_encounter":
+                regions, lms = make_random_encounter_layout(
                     rng, n=self.n_robots, landmark_spacing=self.landmark_spacing)
-            elif self.layout_mode == "mix":
+                self.encounter_regions = regions
+            elif mode == "flows":
+                regions, lms = make_flows_layout(
+                    rng, n=self.n_robots, landmark_spacing=self.landmark_spacing,
+                    arena_scale=self.arena_scale)
+                self.encounter_regions = regions
+            elif mode == "random_100":
+                regions, lms = make_random_100_layout(
+                    rng, n=self.n_robots, landmark_spacing=self.landmark_spacing,
+                    arena_scale=self.arena_scale)
+                self.encounter_regions = regions
+            elif mode == "random_100_nolm":
+                regions, lms = make_random_100_layout(
+                    rng, n=self.n_robots, landmark_spacing=self.landmark_spacing,
+                    no_landmarks=True, arena_scale=self.arena_scale)
+                self.encounter_regions = regions
+            elif mode == "mix":
                 regions, lms = make_mix_layout(
                     rng, n=self.n_robots, landmark_spacing=self.landmark_spacing)
-            elif self.layout_mode == "spread":
+            elif mode == "spread":
                 regions, lms = make_spread_layout(
                     rng, n=self.n_robots, landmark_spacing=self.landmark_spacing)
             else:
                 n_cl = self._n_clusters
-                if self.layout_mode == "random":
+                if mode == "random":
                     n_cl = int(rng.integers(self._n_clusters, self._n_clusters_max + 1))
                 n_cl = max(1, min(n_cl, self.n_robots))
-                cross = bool(self.layout_mode == "random" and rng.random() < 0.35)
+                cross = bool(mode == "random" and rng.random() < 0.35)
                 regions, lms = make_cluster_mission(
                     rng,
                     n_clusters=n_cl,
                     jitter_m=self.cluster_jitter,
-                    fully_random=(self.layout_mode == "random" or not self._base_cluster_regions),
+                    fully_random=(mode == "random" or not self._base_cluster_regions),
                     cross_goals=cross,
                     landmark_spacing=self.landmark_spacing,
                     base_regions=self._base_cluster_regions,
@@ -868,6 +1248,20 @@ class SwarmParallelEnv(ParallelEnv):
             return [bool(cd[i] == 0) for i in range(self.n_robots)]
         # adaptive: mode_hold is the only gate
         return [bool(self._mode_hold[i] == 0) for i in range(self.n_robots)]
+
+    def action_relevance(self) -> list:
+        """Per-robot bool: can this robot's join/solo choice change anything
+        right now? True if it is in a swarm (solo would make it leave) or a
+        not-yet-arrived robot is within sense radius (cooperate could make it
+        join). Otherwise the action has no effect on the next step."""
+        sim = self.sim
+        N = sim.N
+        xt = np.asarray(sim.x_true)
+        live = ~np.asarray(sim.goal_reached, dtype=bool)
+        d = np.linalg.norm(xt[:, None, :] - xt[None, :, :], axis=-1)
+        near = (d <= sim.sense_radius) & live[None, :]
+        np.fill_diagonal(near, False)
+        return [bool(sim.swarm_ids[i] is not None or near[i].any()) for i in range(N)]
 
     def state(self):
         """Centralized critic state (vector, image, or hybrid dict)."""
@@ -1116,7 +1510,144 @@ class SwarmParallelEnv(ParallelEnv):
             if self.obs_kind == "image":
                 return img
             return {"image": img, "vec": self._get_vec_obs(robot_idx)}
+        if self.actor_vec == "v3":
+            return self._get_vec_obs_v3(robot_idx)
         return self._get_vec_obs(robot_idx)
+
+    # ------------------------------------------------------------------
+    # 2026-10-19: v3 actor inputs (scale-free + route features) and the
+    # egocentric set-critic observation.
+    # ------------------------------------------------------------------
+    def _route_feats(self, i: int):
+        """(dist to first landmark on my solo route, longest landmark-free
+        leg, landmarks on route), from a Dijkstra plan from my ESTIMATED
+        position -- i.e. the route I would fly if I left the swarm now.
+        Cached; refreshed every route_refresh steps or on membership change."""
+        from dynamic_swarm_rl import dijkstra_shortest_path
+        sim = self.sim
+        key = (sim.swarm_ids[i],)
+        c = self._route_cache.get(i)
+        if c is not None and c[0] == key and self.current_step - c[1] < self.route_refresh:
+            return c[2]
+        p = sim.get_pos(true=False)[i]
+        g = sim.final_goals[i]
+        path, _bn = dijkstra_shortest_path(p, g, sim.landmarks, sim.max_hop)
+        pts = [np.asarray(q, float) for q in path]
+        # Landmarks the robot would actually SEE along that route: within
+        # landmark_sense of the polyline. Arc-length positions s of their
+        # closest points give: distance until the first fix, the longest
+        # stretch with no fix (dead-reckoning only), and how many fixes.
+        seg_len = [float(np.linalg.norm(pts[k + 1] - pts[k])) for k in range(len(pts) - 1)]
+        L = float(sum(seg_len))
+        rs = float(getattr(sim, "landmark_sense", 60.0))
+        hits = []
+        if L > 1e-6 and sim.landmarks:
+            lm = np.asarray(sim.landmarks, float)
+            best_d = np.full(len(lm), np.inf); best_s = np.zeros(len(lm)); s0 = 0.0
+            for k in range(len(pts) - 1):
+                a, b = pts[k], pts[k + 1]; ab = b - a; l2 = float(ab @ ab)
+                tpar = np.clip(((lm - a) @ ab) / l2, 0.0, 1.0) if l2 > 1e-9 else np.zeros(len(lm))
+                d = np.linalg.norm(lm - (a + tpar[:, None] * ab), axis=1)
+                better = d < best_d
+                best_d[better] = d[better]; best_s[better] = s0 + tpar[better] * seg_len[k]
+                s0 += seg_len[k]
+            hits = sorted(best_s[best_d <= rs])
+        marks = [0.0] + list(hits) + [L]
+        d_first = hits[0] if hits else L
+        max_gap = max(marks[k + 1] - marks[k] for k in range(len(marks) - 1)) if L > 0 else 0.0
+        feats = (d_first, max_gap, len(hits))
+        self._route_cache[i] = (key, self.current_step, feats)
+        return feats
+
+    def _get_vec_obs_v3(self, robot_idx: int) -> np.ndarray:
+        """16-D actor vector. Same meaning for any team size / map size:
+        no N-1 or max_distance/max_uncertainty/max_steps normalisers."""
+        sim = self.sim
+        i = robot_idx
+        pos = sim.get_pos(true=False)
+        th = sim.get_heading_filtered()
+        p_i = pos[i]
+        hvec = np.array([np.cos(th[i]), np.sin(th[i])])
+        trP = float(np.trace(sim.get_cov(i)))
+        log_unc = np.log1p(trP) / 7.0
+        goal = sim.final_goals[i]
+        gd = goal - p_i
+        dist = float(np.linalg.norm(gd))
+        gu = gd / dist if dist > 1e-6 else np.zeros(2)
+        goal_dist = min(dist / 1000.0, 3.0)
+        goal_align = float(hvec @ gu) if dist > 1e-6 else 1.0
+        nbr_align, goal_vs_nbr = self._nearest_swarm_info(i)
+        sid = sim.swarm_ids[i]
+        in_swarm = 1.0 if sid is not None else 0.0
+        members = sim.swarms.get(sid, {}).get('members', []) if sid is not None else []
+        if sid is not None and len(members) > 1:
+            swarm_mean_align = float(np.dot(sim.get_final_dir(i),
+                                            sim.get_swarm_mean_dir(sid, exclude_robot=i)))
+            mh = np.mean([[np.cos(th[j]), np.sin(th[j])] for j in members], axis=0)
+            mhn = np.linalg.norm(mh)
+            swarm_head_vs_goal = float((mh / mhn) @ gu) if mhn > 1e-6 else goal_align
+        else:
+            swarm_mean_align = 0.0
+            swarm_head_vs_goal = goal_align
+        min_stay = float(getattr(sim, "min_frames_in_swarm", 80))
+        frames_norm = float(np.clip(sim.frames_in_swarm[i] / max(min_stay, 1.0), 0.0, 2.0))
+        n_nbrs = sum(1 for j in range(sim.N) if j != i and not sim.goal_reached[j]
+                     and np.linalg.norm(sim.x_true[i] - sim.x_true[j]) <= sim.sense_radius)
+        init_d = max(self._initial_dist[i], 1.0)
+        progress = float(np.clip(1.0 - dist / init_d, 0.0, 1.0))
+        arrived = 1.0 if self._arrived[i] else 0.0
+        swarm_size = min(len(members), 10) / 10.0 if sid is not None else 0.1
+        d_first, max_gap, n_lm = self._route_feats(i)
+        return np.array([
+            log_unc, goal_dist, goal_align, nbr_align, goal_vs_nbr, in_swarm,
+            swarm_mean_align, frames_norm, min(n_nbrs, 10) / 10.0, progress,
+            arrived, swarm_size, swarm_head_vs_goal,
+            min(d_first / 300.0, 3.0), min(max_gap / 300.0, 3.0), min(n_lm, 10) / 10.0,
+        ], dtype=np.float32)
+
+    def critic_obs(self, robot_idx: int) -> np.ndarray:
+        """Egocentric, privileged critic input for agent robot_idx, flat:
+        [own (CRITIC_OWN_DIM) | other_1 .. other_{N-1} (CRITIC_OTHER_DIM each)].
+        Others are listed nearest-first (order does not matter to the set
+        critic; it only makes a plain-MLP fallback saner). Frame: origin at my
+        TRUE position, +x along my TRUE goal direction."""
+        sim = self.sim
+        i = robot_idx
+        xt = sim.x_true
+        xh = sim.get_pos(true=False)
+        own_v3 = self._get_vec_obs_v3(i)
+        err = float(np.linalg.norm(xh[i] - xt[i]))
+        g = sim.final_goals[i] - xt[i]
+        gn = float(np.linalg.norm(g))
+        u = g / gn if gn > 1e-6 else np.array([1.0, 0.0])
+        R = np.array([[u[0], u[1]], [-u[1], u[0]]])       # world -> my frame
+        horizon = float(self.max_steps or self.hard_cap)
+        own = np.concatenate([own_v3, np.array([
+            min(err / 50.0, 4.0), min(gn / 1000.0, 3.0),
+            float(self.current_step / max(horizon, 1.0))], dtype=np.float32)])
+        th = sim.phi_true
+        others = []
+        for j in range(sim.N):
+            if j == i:
+                continue
+            d = R @ (xt[j] - xt[i])
+            dist = float(np.linalg.norm(d))
+            hj = R @ np.array([np.cos(th[j]), np.sin(th[j])])
+            gj = sim.final_goals[j] - xt[j]
+            gjn = float(np.linalg.norm(gj))
+            gju = R @ (gj / gjn) if gjn > 1e-6 else np.zeros(2)
+            sj = sim.swarm_ids[j]
+            others.append((dist, np.array([
+                np.clip(d[0] / 100.0, -10, 10), np.clip(d[1] / 100.0, -10, 10),
+                min(dist / 50.0, 10.0), hj[0], hj[1], gju[0], gju[1],
+                min(gjn / 1000.0, 3.0), np.log1p(float(np.trace(sim.get_cov(j)))) / 7.0,
+                1.0 if (sj is not None and sj == sim.swarm_ids[i]) else 0.0,
+                1.0 if sj is not None else 0.0,
+                1.0 if self._arrived[j] else 0.0,
+                1.0,                                        # valid-slot flag
+            ], dtype=np.float32)))
+        others.sort(key=lambda t: t[0])
+        return np.concatenate([own] + [o for _, o in others]).astype(np.float32)
 
     def _team_cov_norm(self) -> float:
         """Team-mean cov trace normalised by max_uncertainty."""
@@ -1179,6 +1710,24 @@ class SwarmParallelEnv(ParallelEnv):
         parts["raw_unclipped"] = raw
         return float(np.clip(raw, -10.0, 120.0)), parts
 
+    def _reward_phys(self, robot_idx: int, at_goal: bool, trace_P: float):
+        """Per-robot reward in physical units (seconds, m^2). No division by
+        team size or horizon; no goal bonus. Zero once the robot has arrived
+        (with stop_cov_at_arrival it is retired at that step anyway)."""
+        zero = dict(r_progress=0.0, r_cov=0.0, r_time=0.0, r_switch=0.0,
+                    r_join=0.0, r_goal=0.0, cov_scale_factor=0.0, raw_unclipped=0.0)
+        if self._arrived[robot_idx]:
+            return 0.0, zero
+        dt = float(getattr(self.sim, "dt", 1.0))
+        if at_goal:
+            self._arrived[robot_idx] = True
+        r_time = -self.c_time * dt
+        r_cov = -self.c_cov * trace_P * dt
+        r_switch = -self.c_switch if self._switched_mode[robot_idx] else 0.0
+        raw = r_time + r_cov + r_switch
+        parts = dict(zero, r_time=r_time, r_cov=r_cov, r_switch=r_switch, raw_unclipped=raw)
+        return float(raw), parts
+
     def _team_cov_mean(self) -> float:
         """Team-mean cov trace in metres^2, computed once per env step."""
         if self._team_cov_cache[0] != self.current_step:
@@ -1208,6 +1757,8 @@ class SwarmParallelEnv(ParallelEnv):
 
         if self.reward_mode == "evalmatch":
             return self._reward_evalmatch(robot_idx, at_goal, prev_d, curr_dist)
+        if self.reward_mode == "phys":
+            return self._reward_phys(robot_idx, at_goal, trace_P)
 
         cov_norm = float(np.clip(trace_P / self.max_uncertainty, 0.0, 1.0))
         cov_multiplier = float(np.exp(-12.0 * cov_norm))

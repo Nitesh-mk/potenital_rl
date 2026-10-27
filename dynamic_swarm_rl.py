@@ -16,10 +16,11 @@ from collections import defaultdict
 from typing import List, Tuple, Optional, Dict, Any
 
 from centralized_ekf_gpt import (
-    wrap_to_pi, rot2, Qi_paper, 
+    wrap_to_pi, rot2, Qi_paper, dr_step, rb_to_xy, R_sensor_cons,
     R_sensor_from_range_bearing, R_theta_term, cross_corr_theta,
     CentralizedSwarmEKF
 )
+import centralized_ekf_gpt as _ekf_mod
 from swarm_membership import manage_swarms
 
 # -----------------------------
@@ -1047,6 +1048,7 @@ class DynamicSwarmRL:
             self.w_cmd = self.w_cmd_smooth
         self._phys_prof["control_grad"] += _time.perf_counter() - _t0
         
+        _x_prev = self.x_true.copy()   # for odometry-consistent DR
         # --- True motion ---
         _t0 = _time.perf_counter()
         if self.controller_mode in PG_MODES:
@@ -1088,15 +1090,38 @@ class DynamicSwarmRL:
             
         # --- Heading and speed measurements ---
         self.phi_meas = wrap_to_pi(self.phi_true + np.random.randn(self.N) * self.sigma_phi)
+        # Gyro-predicted heading BEFORE this step's magnetometer fix: used to
+        # orient the DR process noise so Q is independent of this step's error.
+        self.phi_prior = self.phi_hat.copy()
         self._update_heading()
         self.v_meas = np.array([
             (v_applied[i] if not self.goal_reached[i] else 0.0) + np.random.randn() * self.sigma_v_meas
             for i in range(self.N)
         ])
+        self.v_cmd_applied = np.where(np.asarray(self.goal_reached), 0.0, v_applied)
         self._phys_prof["motion"] += _time.perf_counter() - _t0
         
         # --- DR propagation and EKF updates ---
-        v_meas_dict = {i: self.v_meas[i] for i in range(self.N)}
+        # Odometry for dead reckoning. Legacy: full commanded speed along the
+        # end-of-step magnetometer heading. With CONSISTENT_EKF the robot is
+        # modelled as integrating its odometry at the control rate, so its DR
+        # step is the actual displacement (course + length) corrupted by the
+        # magnetometer heading error and speed noise. The legacy form
+        # overshoots whenever heading changes inside the 1 s step (swarm
+        # formation keeping): +26 m common-mode along-track drift with
+        # landmarks off, in-swarm NEES ~2.5x too high.
+        if _ekf_mod.CONSISTENT_EKF:
+            disp = self.x_true - _x_prev
+            dlen = np.linalg.norm(disp, axis=1)
+            self.v_odo = np.where(np.asarray(self.goal_reached), 0.0,
+                                  dlen / self.dt + np.random.randn(self.N) * self.sigma_v_meas)
+            course = np.where(dlen > 1e-9, np.arctan2(disp[:, 1], disp[:, 0]), self.phi_meas)
+            self.phi_odo = wrap_to_pi(course + np.random.randn(self.N) * self.sigma_phi)
+        else:
+            self.v_odo = self.v_meas
+            self.phi_odo = self.phi_meas
+        v_meas_dict = {i: self.v_odo[i] for i in range(self.N)}
+        phi_odo_dict = {i: self.phi_odo[i] for i in range(self.N)}
         phi_meas_dict = {i: self.phi_meas[i] for i in range(self.N)}
         p_true_dict = {i: self.x_true[i].copy() for i in range(self.N)}
         
@@ -1105,22 +1130,27 @@ class DynamicSwarmRL:
         for i in range(self.N):
             if self.swarm_ids[i] is None:
                 # DR propagation
-                vm = self.v_meas[i]
-                pm = self.phi_meas[i]
-                self.x_hat[i, 0] += self.dt * vm * np.cos(pm)
-                self.x_hat[i, 1] += self.dt * vm * np.sin(pm)
-                Q_i = Qi_paper(self.dt, pm, self.sigma_v_meas, self.sigma_phi, vm)
+                vm = self.v_odo[i]
+                pm = self.phi_odo[i]
+                self.x_hat[i] += dr_step(self.dt, vm, pm, self.sigma_phi)
+                if _ekf_mod.CONSISTENT_EKF:
+                    Q_i = Qi_paper(self.dt, self.phi_prior[i], self.sigma_v_meas,
+                                   self.sigma_phi, self.v_cmd_applied[i])
+                else:
+                    Q_i = Qi_paper(self.dt, pm, self.sigma_v_meas, self.sigma_phi, vm)
                 self.P_hat[i] = self.P_hat[i] + Q_i
                 # Landmark-only correction
-                self.solo_landmark_update(i, self.x_true[i], pm)
+                self.solo_landmark_update(i, self.x_true[i], self.phi_meas[i])
         self._phys_prof["ekf_solo"] += _time.perf_counter() - _t0
         
         # Swarm robots: centralized EKF propagation + full update
         _t0 = _time.perf_counter()
         for sid, swarm_data in self.swarms.items():
             ekf = swarm_data['ekf']
-            ekf.propagate(v_meas_dict, phi_meas_dict, self.dt,
-                         self.sigma_v_meas, self.sigma_phi)
+            ekf.propagate(v_meas_dict, phi_odo_dict, self.dt,
+                         self.sigma_v_meas, self.sigma_phi,
+                         phi_q={i: self.phi_prior[i] for i in range(self.N)},
+                         v_q={i: self.v_cmd_applied[i] for i in range(self.N)})
             n_meas = ekf.ekf_update(
                 p_true_dict, phi_meas_dict,
                 self.landmarks,
@@ -1199,7 +1229,7 @@ class DynamicSwarmRL:
         b_m = wrap_to_pi(b_true + np.random.randn() * self.sigma_b_rr)
         
         # Measurement model
-        z = np.array([r_m * np.cos(b_m), r_m * np.sin(b_m)])
+        z = rb_to_xy(r_m, b_m, self.sigma_b_rr)
         pi_hat = self.x_hat[i]
         pj_hat = self.x_hat[j]
         h_pred = CiT @ (pj_hat - pi_hat)
@@ -1208,7 +1238,7 @@ class DynamicSwarmRL:
         H = -CiT  # (2, 2)
         
         # Measurement noise
-        R_sensor = R_sensor_from_range_bearing(r_m, b_m, self.sigma_r_rr, self.sigma_b_rr)
+        R_sensor = R_sensor_cons(r_m, b_m, h_pred, self.sigma_r_rr, self.sigma_b_rr)
         R_theta = R_theta_term(h_pred, self.sigma_phi)
         R_total = R_sensor + R_theta
         
@@ -1308,8 +1338,7 @@ class DynamicSwarmRL:
         for i in range(self.N):
             vm = self.v_meas[i]
             pm = self.phi_meas[i]
-            self.x_hat[i, 0] += self.dt * vm * np.cos(pm)
-            self.x_hat[i, 1] += self.dt * vm * np.sin(pm)
+            self.x_hat[i] += dr_step(self.dt, vm, pm, self.sigma_phi)
             Q_i = Qi_paper(self.dt, pm, self.sigma_v_meas, self.sigma_phi, vm)
             self.P_hat[i] = self.P_hat[i] + Q_i
             # Landmark correction
@@ -1592,7 +1621,7 @@ class DynamicSwarmRL:
             b_true = np.arctan2(d_i[1], d_i[0])
             r_m = r_true + np.random.randn() * self.sigma_r_lm
             b_m = wrap_to_pi(b_true + np.random.randn() * self.sigma_b_lm)
-            z_iL = np.array([r_m * np.cos(b_m), r_m * np.sin(b_m)])
+            z_iL = rb_to_xy(r_m, b_m, self.sigma_b_lm)
             h_iL = CiT @ (pL - pi_hat)
             H_iL = -CiT  # (2, 2) — single robot state
             idx = len(z_blocks)
@@ -1610,7 +1639,7 @@ class DynamicSwarmRL:
             H = np.vstack(H_blocks)
             R = np.zeros((2*m, 2*m))
             for (_, idx, h_pred, r_m, b_m, sr, sb) in meta:
-                R_sensor = R_sensor_from_range_bearing(r_m, b_m, sr, sb)
+                R_sensor = R_sensor_cons(r_m, b_m, h_pred, sr, sb)
                 R_th = R_theta_term(h_pred, self.sigma_phi)
                 R[2*idx:2*idx+2, 2*idx:2*idx+2] = R_sensor + R_th
             # Same-observer cross-correlations

@@ -1,0 +1,32 @@
+{
+ "tuned g0.85/0.70": {
+  "gj": 0.85,
+  "gs": 0.7,
+  "s_need": null,
+  "G_need": null,
+  "leave_noneed": false,
+  "rho": null,
+  "Lmin": null,
+  "pick": "align"
+ },
+ "best gate: g0.70/0.50": {
+  "gj": 0.7,
+  "gs": 0.5,
+  "s_need": null,
+  "G_need": null,
+  "leave_noneed": false,
+  "rho": null,
+  "Lmin": null,
+  "pick": "align"
+ },
+ "best info: g0.50/0.50 need_gap>=250 ride>=150": {
+  "gj": 0.5,
+  "gs": 0.5,
+  "s_need": null,
+  "G_need": 250,
+  "leave_noneed": false,
+  "rho": null,
+  "Lmin": 150,
+  "pick": "align"
+ }
+}

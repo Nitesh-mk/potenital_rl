@@ -1,0 +1,741 @@
+% =====================================================================
+%  Chapter: Flexible Formations through Opportunistic Swarming
+%  Expanded version with the full implementation framework.
+%
+%  Packages used (most are already in the thesis preamble):
+%    amsmath, amssymb, graphicx, booktabs, tabularx, subcaption,
+%    tikz with \usetikzlibrary{arrows.meta}
+%  New figures (in figs/swarm/): impl_dr_bias.png, impl_cov_join.png,
+%    impl_pg_utility.png, impl_planner.png, impl_gate.png,
+%    impl_route_features.png
+%  New bibliography entry: lerro1993tracking (see refs_swarm_additions.bib)
+% =====================================================================
+
+\chapter{Flexible Formations through Opportunistic Swarming}\label{ch:swarm}
+
+\textit{This chapter describes ongoing work.}
+
+\section{Introduction}\label{sec:sw-intro}
+
+Chapter~\ref{ch:fixed} showed that a planner can keep a GPS-denied fleet localized by designing its formation, but the formation was fixed: every vehicle moved with the group, roles were assigned centrally, and robots travelled together regardless of their own goals. This chapter relaxes both restrictions. Each robot now has its own start and goal and travels toward it independently. Robots whose routes overlap may form a \emph{swarm}, a temporary group that flies in formation and shares a joint estimator, and they leave it when their routes diverge. Formations therefore form and dissolve on their own; we call this \emph{opportunistic swarming}.
+
+The central question is when a robot should cooperate. Joining a swarm slows the growth of position uncertainty, because members range to one another and share every landmark any of them sees (Figure~\ref{fig:sw-schematic}). It also costs time, because a swarm travels toward the mean goal of its members, so a robot whose goal is off that heading makes a detour. The best choice depends on the robot's uncertainty, the landmarks along its route, how long the shared route lasts and how many robots are nearby. The decision must be made by each robot from local information and must scale from a dozen robots to hundreds.
+
+This chapter contributes:
+\begin{enumerate}
+  \item an opportunistic swarm framework that combines a solo filter and a joint per-swarm extended Kalman filter built on the collective localization model of Roumeliotis and Bekey, a potential-game formation controller, landmark-hop path planning and a per-robot cooperation decision, with a heuristic and a learned decision sharing every other component;
+  \item a consistency analysis of the swarm filter that identifies four sources of over-confidence and reduces the ratio of squared error to reported variance from 3.9--7.1 to 1.2--1.7;
+  \item a decentralized cooperation policy trained by multi-agent proximal policy optimization (MAPPO) with scale-free local observations and an attention-based set critic, which transfers from 12 to 200 robots without retraining and matches a sweep-tuned threshold rule without per-map tuning;
+  \item a rule-based headroom analysis that measures how much any cooperation decision could improve on a tuned threshold, and explains the results.
+\end{enumerate}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.6\linewidth]{figs/swarm/motivation_schematic.png}
+\caption{Schematic. A robot alone accumulates uncertainty between landmarks (top). A swarm whose members range to one another spreads landmark information across the group, so uncertainty grows more slowly (bottom).}
+\label{fig:sw-schematic}
+\end{figure}
+
+% =====================================================================
+\section{Problem Formulation}\label{sec:sw-problem}
+
+Consider $N$ robots moving in the plane among $M$ landmarks with known positions $\{\ell_k\}_{k=1}^M$. Robot $i$ starts at $s_i$ and must reach its goal $g_i$. It knows its goal and the landmark map, measures its forward speed $v_m$ (odometry) and heading $\phi_m$ (magnetometer), and measures the relative position (range and bearing) of landmarks within $R_\ell$ and of other robots within the sensing radius $R_s$. It does not know its true position $p_i$; it maintains an estimate $\hat p_i$ and covariance $P_i$.
+
+The performance of robot $i$ is measured by a per-robot cost that trades arrival time against uncertainty en route:
+\begin{equation}
+J_i = c_t\, T_i + c_P \int_0^{T_i} \operatorname{tr} P_i(t)\, dt + c_s\, n_i^{\text{switch}},
+\label{eq:sw-cost}
+\end{equation}
+where $T_i$ is the arrival time, $n_i^{\text{switch}}$ is the number of times robot $i$ joins or leaves a swarm, and $c_t, c_P, c_s$ are weights. The decision variable of interest is a binary action $a_i(t) \in \{\text{cooperate}, \text{solo}\}$ taken by each robot at each step; all other components (partner selection, formation control, routing and estimation) are shared by every decision policy so that comparisons isolate the decision.
+
+Experiments use several map families. In the \emph{conic} layout all robots start at one depot and fan out to goals in one general direction. In the \emph{random-route} layout 12 robots have routes within $\pm35^\circ$ of east--west across a 1.6~km arena, with landmark spacing drawn from 320--800~m. \emph{Any-direction} maps place starts and goals uniformly, with trips of at least 650~m. The \emph{flows} map is a large map (3.6~km~$\times$~2.4~km, up to 1.5$\times$ scale) with hub-to-hub traffic: 75--88\% of robots share a route and 20\% are background traffic, with merges, splits and crossings. The time step is $\Delta t = 1$~s, $R_s = 50$~m and $R_\ell = 60$~m.
+
+% =====================================================================
+\section{Framework}\label{sec:sw-framework}
+
+The framework has four coupled components (Figure~\ref{fig:sw-arch}): localization, swarming, path planning and the cooperation decision. They are executed in a fixed order once per time step (Figure~\ref{fig:sw-step}). Membership changes alter the structure of the estimator, the neighbours seen by the controller and the route, so the components form a closed loop. Throughout, robots act on their \emph{estimates}: control, membership, planning and decisions use $\hat p_i$, $P_i$ and the filtered heading, while the true state is used only to simulate motion and sensing.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw=black!70,thick,rounded corners=3pt,align=center,text width=2.6cm,minimum height=1.5cm,font=\small},
+  arr/.style={-{Stealth[length=6pt]},thick},
+  lab/.style={font=\footnotesize,align=center}]
+\node[box] (l) at (0,0) {\textbf{1 Localization}\\\footnotesize solo EKF / joint swarm EKF};
+\node[box] (c) at (3.6,0) {\textbf{2 Swarming}\\\footnotesize membership manager, potential-game control};
+\node[box] (p) at (7.2,0) {\textbf{3 Path planning}\\\footnotesize landmark-hop Dijkstra};
+\node[box,fill=black!8] (d) at (10.8,0) {\textbf{4 Join / leave}\\\footnotesize heuristic or learned};
+\draw[arr] (l)--(c); \draw[arr] (c)--(p); \draw[arr] (p)--(d);
+\draw[arr] (d.south) -- ++(0,-0.6) -| node[pos=0.25,below,font=\footnotesize]{membership changes the estimator, controller and route} (l.south);
+\end{tikzpicture}
+\caption{The opportunistic swarm framework. The heuristic and the learned policy differ only in component 4.}
+\label{fig:sw-arch}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  st/.style={draw=black!70,thick,rounded corners=3pt,align=center,text width=2.05cm,minimum height=1.45cm,font=\footnotesize},
+  arr/.style={-{Stealth[length=5pt]},thick}]
+\node[st,fill=black!8] (a) at (0,0)   {\textbf{1 Decide}\\RL bit or threshold};
+\node[st] (b) at (2.6,0) {\textbf{2 Manage}\\membership, filters, routes};
+\node[st] (c) at (5.2,0)  {\textbf{3 Waypoints}\\arrival, advance $w_k$};
+\node[st] (d) at (7.8,0) {\textbf{4 Control}\\$10\times0.1$~s substeps};
+\node[st] (e) at (10.4,0)  {\textbf{5 Sense}\\odometry, heading, range--bearing};
+\node[st] (f) at (13.0,0){\textbf{6 Estimate}\\solo and swarm EKF};
+\foreach \u/\v in {a/b,b/c,c/d,d/e,e/f} \draw[arr] (\u)--(\v);
+\draw[arr] (f.south) -- ++(0,-0.45) -| node[pos=0.25,below,font=\footnotesize]{new $\hat p_i, P_i$ feed the next decision} (a.south);
+\end{tikzpicture}
+\caption{Order of operations inside one 1-s step of the simulator.}
+\label{fig:sw-step}
+\end{figure}
+
+Table~\ref{tab:sw-params} lists the robot and sensor parameters used throughout the chapter.
+
+\begin{table}[htbp]
+\centering
+\caption{Robot, sensor and framework parameters.}
+\label{tab:sw-params}
+\small
+\begin{tabular}{@{}llr@{}}
+\toprule
+Quantity & Symbol & Value\\\midrule
+Commanded speed (fixed, never a decision) & $v_c$ & 5~m/s\\
+Time step / control substeps & $\Delta t$, $\delta$ & 1~s, 0.1~s\\
+Magnetometer heading noise & $\sigma_\phi$ & $30^\circ$\\
+Gyro (yaw-rate) noise & $\sigma_\omega$ & $3^\circ$/s\\
+Odometry speed noise & $\sigma_v$ & 1~m/s\\
+Range / bearing noise (robots and landmarks) & $\sigma_r$, $\sigma_b$ & 2~m, $15^\circ$\\
+Robot--robot / landmark sensing radius & $R_s$, $R_\ell$ & 50~m, 60~m\\
+Initial estimate & $\hat p_i(0)$, $P_i(0)$ & $p_i(0)+\mathcal N(0,1.5^2 I)$, $3I$~m$^2$\\
+Maximum planning hop & $d_{\max}$ & 500~m\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Motion model.} Each robot is a unicycle with constant forward speed and commanded turn rate $\omega_i$. Within a step the motion is integrated with ten substeps of length $\delta = \Delta t/10$,
+\begin{equation}
+\theta_i \leftarrow \theta_i + \omega_i\,\delta, \qquad
+p_i \leftarrow p_i + \delta\, v_i \begin{bmatrix}\cos\theta_i\\ \sin\theta_i\end{bmatrix},
+\label{eq:sw-unicycle}
+\end{equation}
+and the turn rate is recomputed on every substep, because the controller of Section~\ref{sec:sw-control} was designed for a 0.1~s control tick.
+
+% ---------------------------------------------------------------------
+\subsection{Localization}\label{sec:sw-loc}
+
+\subsubsection{Collective localization model}
+
+The estimator follows the collective localization framework of Roumeliotis and Bekey \parencite{roumeliotis2002distributed}. They view a team of robots that can sense one another as a single ``group organism'' whose state is the stack of the individual robot states, and they estimate it with one Kalman filter. Three properties of their model are central to this chapter. First, while robots move without sensing one another, the propagation of the stacked state is block-diagonal: each robot's motion depends only on its own proprioceptive measurements, and the process noise of different robots is uncorrelated. Second, a robot that has no shared history with the others enters with an uncorrelated (block-diagonal) covariance. Third, a relative measurement between two robots, expressed in the observer's frame, introduces cross-correlation terms into the joint covariance; these terms carry the shared knowledge of the group and must be retained in every later propagation and update, so that one robot's landmark fix also corrects the robots it has ranged to. Roumeliotis and Bekey also show that the centralized filter can be decomposed into communicating per-robot filters that exchange information only when robots meet \parencite{roumeliotis2002distributed}, and the accuracy gains of this scheme were analysed in \parencite{1668252}.
+
+Our implementation uses this model with three adaptations to the opportunistic setting.
+\begin{enumerate}
+  \item \textbf{Position-only state.} Heading is measured directly by a magnetometer with bounded error, so the filter state of robot $i$ is its planar position $p_i$. Heading error is not estimated; it is treated as a noise source in both the process model and the measurement model, in the same way that the observer's orientation error enters the relative position error in \parencite{roumeliotis2002distributed}.
+  \item \textbf{One group per swarm.} The ``group organism'' is a swarm, not the whole team. Each swarm runs its own centralized filter over its current members, and the set of filters changes as robots join, leave and swarms split.
+  \item \textbf{Landmarks.} Known landmarks provide absolute range--bearing fixes to solo robots and to every member of a swarm.
+\end{enumerate}
+
+\subsubsection{Propagation by dead reckoning}
+
+Odometry reports the distance travelled in the step and the course, both corrupted by sensor noise:
+\begin{equation}
+v_o = \frac{\|\Delta p\|}{\Delta t} + n_v, \qquad \phi_o = \angle \Delta p + n_\phi, \qquad n_v\sim\mathcal N(0,\sigma_v^2),\; n_\phi\sim\mathcal N(0,\sigma_\phi^2).
+\label{eq:sw-odo}
+\end{equation}
+Because $\mathbb{E}[\cos n_\phi] = e^{-\sigma_\phi^2/2}$, integrating $v_o[\cos\phi_o,\sin\phi_o]^\top$ directly shortens every step on average. With $\sigma_\phi = 30^\circ$ the factor is $0.87$, so a raw dead-reckoning estimate lags the robot by 13\% of the distance travelled (Figure~\ref{fig:sw-drbias}a). The propagation therefore divides by
+\begin{equation}
+\kappa = \mathbb{E}[\cos n_\phi] = e^{-\sigma_\phi^2/2},
+\end{equation}
+giving
+\begin{equation}
+\hat p_i^- = \hat p_i + \frac{\Delta t\, v_o}{\kappa}\begin{bmatrix}\cos\phi_o\\ \sin\phi_o\end{bmatrix}, \qquad
+P_i^- = P_i + Q_i .
+\label{eq:sw-prop}
+\end{equation}
+The process noise is the covariance of the rescaled step. In the body frame its along-track and cross-track variances are
+\begin{equation}
+Q_i = C(\hat\phi_i^-)\begin{bmatrix}
+\Delta t^2\Big(\dfrac{\sigma_v^2}{\kappa^2} + v^2\,\dfrac{\operatorname{Var}(\cos n_\phi)}{\kappa^2}\Big) & 0\\[8pt]
+0 & \Delta t^2\, v^2\,\dfrac{\operatorname{Var}(\sin n_\phi)}{\kappa^2}
+\end{bmatrix} C(\hat\phi_i^-)^\top,
+\label{eq:sw-Q}
+\end{equation}
+\begin{equation}
+\operatorname{Var}(\cos n_\phi) = \tfrac12\big(1+e^{-2\sigma_\phi^2}\big) - e^{-\sigma_\phi^2}, \qquad
+\operatorname{Var}(\sin n_\phi) = \tfrac12\big(1-e^{-2\sigma_\phi^2}\big),
+\end{equation}
+where $C(\phi)$ is the planar rotation and the small product of speed and heading noise is dropped. Two choices make $Q_i$ independent of the error it describes: it is rotated by the gyro-predicted heading $\hat\phi_i^-$ from before this step's magnetometer reading, and it uses the commanded speed $v$ rather than the noisy odometry. With the parameters of Table~\ref{tab:sw-params}, the per-step standard deviations are 1.5~m along track and 2.6~m across track; Figure~\ref{fig:sw-drbias} confirms that the debiased estimate is unbiased and that the spread over 300~s matches $\sum Q$.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figs/swarm/impl_dr_bias.png}
+\caption{Dead reckoning over 300~s of straight flight at 5~m/s, 400 Monte Carlo runs, computed with the simulator's propagation code. (a) The raw step lags by about 190~m; the debiased step is unbiased and stays inside the $\pm1\sigma$ envelope predicted by $Q$. (b) End-point errors with the $1\sigma$ and $3\sigma$ ellipses of $\sum Q$.}
+\label{fig:sw-drbias}
+\end{figure}
+
+\paragraph{Heading for control.} The position filter uses the raw magnetometer heading $\phi_m$, but the controller should not steer on a reading with $30^\circ$ noise. A scalar Kalman filter fuses the gyro and the magnetometer for control only:
+\begin{equation}
+\hat\phi^- = \hat\phi + \omega\,\delta,\quad P_\phi^- = P_\phi + (\sigma_\omega\delta)^2,\qquad
+K_\phi = \frac{P_\phi^-}{P_\phi^- + \sigma_\phi^2},\quad
+\hat\phi = \hat\phi^- + K_\phi\,\operatorname{wrap}(\phi_m - \hat\phi^-).
+\label{eq:sw-heading}
+\end{equation}
+The prediction runs on every substep and the correction once per step.
+
+\subsubsection{Relative measurement model}
+
+Robot $i$ measures range $r$ and bearing $b$ to a landmark $\ell$ or to another robot $j$, in its own body frame (Figure~\ref{fig:sw-meas}). The measurement is converted to Cartesian form and debiased, since $\mathbb E[r_m\cos b_m] = r\cos b\, e^{-\sigma_b^2/2}$ and the raw conversion would shrink every measured vector \parencite{lerro1993tracking}:
+\begin{equation}
+z_{ij} = e^{\sigma_b^2/2}\, r_m \begin{bmatrix}\cos b_m\\ \sin b_m\end{bmatrix}, \qquad r_m = r + n_r,\;\; b_m = b + n_b .
+\end{equation}
+The predicted measurement and its Jacobians are
+\begin{equation}
+h_{ij} = C(\phi_{m,i})^\top(\hat p_j - \hat p_i), \qquad
+\frac{\partial h_{ij}}{\partial p_i} = -C(\phi_{m,i})^\top, \qquad
+\frac{\partial h_{ij}}{\partial p_j} = C(\phi_{m,i})^\top,
+\label{eq:sw-meas}
+\end{equation}
+with $\hat p_j$ replaced by the known $\ell$ for a landmark. The measurement covariance has a sensor part and a heading part:
+\begin{equation}
+R_{ij} = J_g \begin{bmatrix}\sigma_r^2 & 0\\ 0 & \sigma_b^2\end{bmatrix} J_g^\top + \sigma_\phi^2\,(J h_{ij})(J h_{ij})^\top, \qquad
+J_g = \begin{bmatrix}\cos b & -r\sin b\\ \sin b & r\cos b\end{bmatrix}, \qquad
+J = \begin{bmatrix}0&-1\\1&0\end{bmatrix}.
+\label{eq:sw-R}
+\end{equation}
+The sensor Jacobian $J_g$ is evaluated at the polar form $(r,b)$ of the \emph{predicted} measurement $h_{ij}$. Evaluating it at the measured range, as an earlier version did, gives short readings a smaller covariance and more weight, so the update systematically believes ``closer''. The heading part is the first-order effect of the observer's heading error $\varepsilon$, since $C(\phi+\varepsilon)^\top d \approx C(\phi)^\top d - \varepsilon J C(\phi)^\top d$. Because all measurements taken by one robot in one step share the same heading error, they are correlated:
+\begin{equation}
+R_{ab} = \sigma_\phi^2\,(J h_a)(J h_b)^\top \qquad \text{for two measurements $a,b$ by the same observer.}
+\label{eq:sw-Rcross}
+\end{equation}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[>={Stealth[length=5pt]}]
+  \draw[->,thick,black!50] (-0.3,0) -- (6.4,0) node[right,font=\footnotesize]{$x$};
+  \draw[->,thick,black!50] (0,-0.3) -- (0,4.8) node[above,font=\footnotesize]{$y$};
+  \fill[black!75] (1,1.5) circle (3pt) node[below left,font=\small]{$p_i$};
+  \draw[dashed,black!45] (1,1.5) -- (2.4,1.5);
+  \draw[->,very thick,blue!60!black] (1,1.5) -- (2.93,2.02) node[right,font=\footnotesize]{heading $\phi_i$};
+  \draw[->,black!60] (2.0,1.5) arc[start angle=0,end angle=15,radius=1.0];
+  \node[font=\footnotesize,black!70] at (2.3,1.25) {$\phi_i$};
+  \draw[thick,red!50!black] (1,1.5) -- (3.83,4.33) node[midway,above left,font=\footnotesize]{$r$};
+  \draw[->,thick,orange!80!black] (2.55,1.91) arc[start angle=15,end angle=45,radius=1.6];
+  \node[font=\footnotesize,orange!80!black] at (2.95,2.75) {$b$};
+  \fill[orange!80!black] (3.71,4.24) -- (3.95,4.24) -- (3.83,4.45) -- cycle;
+  \node[font=\small,right] at (3.95,4.35) {landmark $\ell$};
+  \fill[black!45] (5.23,0.56) circle (3pt) node[right,font=\small]{robot $j$};
+  \draw[thick,red!50!black,dashed] (1,1.5) -- (5.23,0.56);
+\end{tikzpicture}
+\caption{Range--bearing measurement in the observer's body frame. A robot measures landmarks within $R_\ell$ and other robots within $R_s$; the bearing is relative to its heading, so heading error rotates every measurement it takes.}
+\label{fig:sw-meas}
+\end{figure}
+
+\subsubsection{Solo filter}
+
+A robot that is not in a swarm runs a two-dimensional filter. After propagation \eqref{eq:sw-prop}, all $m$ landmarks within $R_\ell$ are stacked into one update with $z = [z_{i1};\dots;z_{im}]$, $H = [-C^\top;\dots;-C^\top]$ and a $2m\times 2m$ covariance whose diagonal blocks are \eqref{eq:sw-R} and whose off-diagonal blocks are \eqref{eq:sw-Rcross}:
+\begin{equation}
+S = H P_i^- H^\top + R, \qquad K = P_i^- H^\top S^{-1}, \qquad \hat p_i = \hat p_i^- + K(z - h), \qquad P_i = (I - KH)P_i^- .
+\label{eq:sw-update}
+\end{equation}
+With no landmark in range, the prior is kept and $P_i$ grows by $Q_i$ every step.
+
+\subsubsection{Joint swarm filter}
+
+The members $\{1,\dots,M_s\}$ of swarm $s$ share one filter over the stacked state
+\begin{equation}
+\hat x_s = \begin{bmatrix}\hat p_1\\ \vdots\\ \hat p_{M_s}\end{bmatrix}\in\mathbb R^{2M_s}, \qquad
+P_s = \begin{bmatrix} P_{11} & \cdots & P_{1M_s}\\ \vdots & \ddots & \vdots\\ P_{M_s1} & \cdots & P_{M_sM_s}\end{bmatrix},
+\end{equation}
+which is the ``group organism'' of \parencite{roumeliotis2002distributed} restricted to the swarm. Propagation applies \eqref{eq:sw-prop} to each member and adds the block-diagonal process noise,
+\begin{equation}
+P_s^- = P_s + \operatorname{blkdiag}(Q_1,\dots,Q_{M_s}),
+\end{equation}
+so cross-covariances are carried forward unchanged, as in the decoupled propagation of \parencite{roumeliotis2002distributed}. The update stacks every ordered robot--robot pair within $R_s$ and every landmark within $R_\ell$ of any member. A robot--robot measurement touches two blocks,
+\begin{equation}
+z_{ij} = C_i^\top (p_j - p_i) + n_{ij}, \qquad
+H_{ij} = \big[\,0\;\cdots\;\underbrace{-C_i^\top}_{\text{robot } i}\;\cdots\;\underbrace{C_i^\top}_{\text{robot } j}\;\cdots\;0\,\big],
+\end{equation}
+and a landmark measurement touches one, $H_{i\ell} = [\,0\;\cdots\;-C_i^\top\;\cdots\;0\,]$. The batch update \eqref{eq:sw-update} is then applied to $(\hat x_s, P_s)$. The robot--robot rows are what create the cross-covariances $P_{ij}$; through them a landmark fix of one member also corrects its mates. A sequential variant that fuses one $2\times2$ measurement at a time is available for very large swarms; it ignores the cross terms \eqref{eq:sw-Rcross} and is not used in the results.
+
+\subsubsection{Joining, leaving and splitting}
+
+Membership changes are applied to the filters directly. When two solo robots form a swarm, its filter is initialized from their solo states with zero cross-covariance. When robot $k$ joins an existing swarm, the state is augmented,
+\begin{equation}
+\hat x_s \leftarrow \begin{bmatrix}\hat x_s\\ \hat p_k\end{bmatrix}, \qquad
+P_s \leftarrow \begin{bmatrix} P_s & 0\\ 0 & P_k\end{bmatrix}.
+\label{eq:sw-join}
+\end{equation}
+This is the uncorrelated initialization of \parencite{roumeliotis2002distributed}, which is exact for robots with no shared history. In an opportunistic swarm it is an approximation: a robot that was previously in a swarm with some of the members carries correlation with them that is no longer tracked, so \eqref{eq:sw-join} is optimistic, a risk that Roumeliotis and Bekey point out for schemes that ignore information interdependence. Figure~\ref{fig:sw-covjoin} shows the effect on the joint covariance. When robot $k$ leaves, its marginal is extracted and becomes its solo state,
+\begin{equation}
+\hat p_k = [\hat x_s]_k, \qquad P_k = [P_s]_{kk},
+\end{equation}
+and its rows and columns are deleted. When the last-but-one member leaves, the remaining robot is also returned to a solo filter. A swarm whose robot--robot range graph ($\|p_i-p_j\|\le R_s$) becomes disconnected is split into its connected components, each keeping the corresponding marginal of the joint state.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.8\linewidth]{figs/swarm/impl_cov_join.png}
+\caption{Correlation structure of a swarm filter (real run of the filter class: four members fly 40~s together, then a fifth robot joins). (a) The newcomer enters with zero cross-covariance (blue blocks). (b) Five joint updates later, robot--robot measurements have built correlation between the newcomer and the members.}
+\label{fig:sw-covjoin}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.7\linewidth]{figs/swarm/sw_cov_trace.jpg}
+\caption{Per-robot covariance trace for a swarm (joint EKF) and solo flight. Drops correspond to landmark or teammate updates.}
+\label{fig:sw-covtrace}
+\end{figure}
+
+\subsubsection{Estimator consistency}\label{sec:sw-consistency}
+
+A filter that reports smaller uncertainty than its true error makes swarming look more valuable than it is, because the cost \eqref{eq:sw-cost} rewards a small reported $\operatorname{tr}P$. We therefore checked consistency by the ratio of mean squared true error to mean $\operatorname{tr}P$, whose ideal value is one. In an early version of the simulator the ratio was 3.9--7.1 for every policy. Four causes were identified and fixed, each of which appears in the model above:
+\begin{enumerate}
+  \item \textbf{Dead-reckoning bias.} Integrating the step with noisy heading shortened it by the factor $\kappa$ (about 13\% at $30^\circ$), so the estimate lagged the robot. The step is now divided by $\kappa$, as in \eqref{eq:sw-prop}.
+  \item \textbf{Odometry model.} The simulator now integrates the true displacement and adds sensor noise to the measurement \eqref{eq:sw-odo}, instead of integrating the noisy measurement as truth. The earlier form overshot whenever the heading changed within a step, which happens constantly in formation keeping.
+  \item \textbf{Range--bearing conversion.} The Cartesian conversion is debiased and the measurement covariance is evaluated at the predicted, not measured, relative position \eqref{eq:sw-R}.
+  \item \textbf{Swarm drift.} The process noise was rotated by the same noisy heading that produced the step error, which correlated $Q$ with the error and caused relative updates to walk the whole swarm forward. Rotating $Q$ by the prior heading and using the commanded speed, as in \eqref{eq:sw-Q}, removes this effect.
+\end{enumerate}
+After the fixes the ratio is 1.2--1.7 and the median true error at arrival dropped from 29--63~m to 12--21~m across policies. The remaining over-confidence is explained by the zero cross-covariance assumed when a robot joins a swarm \eqref{eq:sw-join}, which Chapter~\ref{ch:future} proposes to address. An important consequence is that an early accuracy advantage of the learned policy was largely an artifact of the over-confident filter; all results below use the corrected filter.
+
+% ---------------------------------------------------------------------
+\subsection{Swarming}\label{sec:sw-control}
+
+Swarming has two parts: a membership manager that decides which robots are in which swarm, and a formation controller that steers each robot.
+
+\subsubsection{Membership manager}
+
+Both the heuristic and the learned decision act through one membership manager; only the answer to ``leave?'' and ``join?'' differs. The quantity that both rules use is the \emph{alignment} of robot $i$ with swarm $s$,
+\begin{equation}
+a_i(s) = \hat g_i^\top\, \frac{\bar g_s - \hat p_i}{\|\bar g_s - \hat p_i\|}, \qquad
+\hat g_i = \frac{g_i - \hat p_i}{\|g_i - \hat p_i\|}, \qquad
+\bar g_s = \frac{1}{|s|}\sum_{m\in s} g_m ,
+\label{eq:sw-align}
+\end{equation}
+the cosine of the angle between the direction to the robot's own goal and the direction to the mean goal of the swarm. Alignment always uses the robots' \emph{personal} goals $g_m$, never the swarm's shared route; otherwise every member would trivially align with its own swarm and no robot would ever peel off. A solo robot is treated as a swarm of one, so joining a solo robot and joining a swarm are the same operation. Swarm $s$ is reachable from robot $i$ if any member is within sensing range, $\exists m\in s: \|\hat p_i-\hat p_m\|\le R_s$.
+
+At every step the manager visits each robot in turn and applies the first matching rule (Figure~\ref{fig:sw-manager}):
+\begin{enumerate}
+  \item if robot $i$ has a cooldown $c_i>0$, decrement it and do nothing else;
+  \item if it is in a swarm and within 10~m of its own goal, release it (arrival) and set $c_i = 50$ steps, so the final approach is always solo;
+  \item if it is in a swarm but no member is within $R_s$, detach it and set $c_i=30$; connectivity is physics, not strategy, and is the same for every policy;
+  \item if it is in a swarm, ask the decision rule whether to \textbf{leave}; if so, detach it and set $c_i=30$;
+  \item if it is solo, ask the decision rule whether to \textbf{join}; if so, it joins the reachable swarm with the largest alignment, $s^\star = \arg\max_{s\in\mathcal S_i} a_i(s)$, and sets $c_i=30$.
+\end{enumerate}
+The per-robot pass can only move solo robots, so two established swarms that meet would otherwise stay separate. After the pass, swarms are therefore merged repeatedly while some pair is mergeable: no member is cooling down, some pair of members is within $R_s$ and the decision rule agrees (Section~\ref{sec:sw-decision}). The resulting labels are applied as a difference to the existing swarms, so that a robot joining a swarm does not reset the filter of the members that did not move: the swarm already holding most of a new group keeps its filter and the others are added by \eqref{eq:sw-join} or removed by marginalization. Every membership change triggers a route replan (Section~\ref{sec:sw-planning}), and disconnected swarms are split. The cooldowns are the same for both decision rules, so a comparison between rules does not also compare two amounts of hysteresis.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  cond/.style={draw=black!60,rounded corners=3pt,align=left,text width=4.6cm,minimum height=0.75cm,font=\footnotesize},
+  dec/.style={cond,draw=black,very thick,fill=black!8},
+  act/.style={draw=black!60,rounded corners=3pt,align=left,text width=4.4cm,minimum height=0.75cm,font=\footnotesize},
+  arr/.style={-{Stealth[length=5pt]},thick}]
+\node[cond] (c1) at (0,0)    {cooldown $c_i>0$};
+\node[cond] (c2) at (0,-1.0) {in swarm and $\|g_i-\hat p_i\|<10$~m};
+\node[cond] (c3) at (0,-2.0) {in swarm, no mate within $R_s$};
+\node[dec]  (c4) at (0,-3.0) {in swarm: \textbf{leave?} (decision rule)};
+\node[dec]  (c5) at (0,-4.0) {solo: \textbf{join?} (decision rule)};
+\node[act]  (a1) at (6.2,0)    {wait, $c_i\leftarrow c_i-1$};
+\node[act]  (a2) at (6.2,-1.0) {release (arrival), $c_i = 50$};
+\node[act]  (a3) at (6.2,-2.0) {detach, $c_i=30$};
+\node[act]  (a4) at (6.2,-3.0) {detach, $c_i=30$};
+\node[act]  (a5) at (6.2,-4.0) {join $s^\star=\arg\max_{s\in\mathcal S_i} a_i(s)$, $c_i=30$};
+\foreach \k in {1,...,5} \draw[arr] (c\k) -- (a\k);
+\node[draw=black!60,rounded corners=3pt,fill=black!4,text width=10.6cm,align=left,font=\footnotesize,minimum height=0.8cm] at (3.1,-5.25)
+  {\textbf{Then:} merge mergeable swarms $\rightarrow$ apply labels as a difference (filter augment / marginalize) $\rightarrow$ replan routes $\rightarrow$ split disconnected swarms};
+\end{tikzpicture}
+\caption{The membership manager, applied to each robot at every step; the first matching row wins. Only the shaded rows depend on the decision rule.}
+\label{fig:sw-manager}
+\end{figure}
+
+\subsubsection{Potential-game formation control}
+
+Within a swarm each robot chooses its heading to increase a local utility, following the potential-game approach to cooperative control \parencite{monderer1996potential,marden2009cooperative}. For robot $i$ with heading $\theta_i$ and current waypoint $w_i$,
+\begin{equation}
+u_i(\theta_i) = w_g \cos\!\big(\angle\hat g^w_i - \theta_i\big)
+ - \frac{1}{n_i}\sum_{j\in\mathcal N_i}\Big[ f_i\, w_I\,(d_{ij}-r^\star)^2 + w_c\,(d_{\min}-d_{ij})_+^2 \Big],
+\label{eq:sw-utility}
+\end{equation}
+where $\hat g^w_i$ is the unit vector from $\hat p_i$ to the waypoint, $\mathcal N_i$ is the set of $n_i$ members of the same swarm within $R_s$, and $(x)_+=\max(x,0)$. The first term aligns the robot with its waypoint, the cohesion term holds swarm-mates near the formation distance $r^\star$, and the collision term is active only below $d_{\min}$ (Figure~\ref{fig:sw-pgutil}a). Distances are predicted one look-ahead step $\ell=1$~m ahead along the current heading,
+\begin{equation}
+d_{ij} = \big\|\hat p_i + \ell\,[\cos\theta_i,\ \sin\theta_i]^\top - \hat p_j\big\|, \qquad
+\frac{\partial d_{ij}}{\partial\theta_i} = \frac{-\Delta_x\sin\theta_i + \Delta_y\cos\theta_i}{d_{ij}},
+\end{equation}
+with $(\Delta_x,\Delta_y)$ the components of the vector inside the norm, so the cohesion and collision terms depend on the heading. The controller performs gradient ascent in heading,
+\begin{equation}
+\Delta\Phi_i = w_g\,\operatorname{wrap}\!\big(\angle\hat g^w_i - \theta_i\big)
+ + \frac{1}{n_i}\sum_{j\in\mathcal N_i}\Big[-2w_I f_i\,(d_{ij}-r^\star) + 2w_c\,(d_{\min}-d_{ij})_+\Big]\frac{\partial d_{ij}}{\partial\theta_i},
+\label{eq:sw-omega}
+\end{equation}
+\begin{equation}
+\omega_i = \operatorname{clip}\big(\eta\,\Delta\Phi_i,\ \pm\omega_{\max}\big),
+\label{eq:sw-omega-clip}
+\end{equation}
+where the goal term uses the wrapped heading error, a well-conditioned surrogate of the gradient of the cosine. Three implementation details matter. First, the pairwise terms are \emph{averaged} over neighbours rather than summed: the goal term is bounded by $w_g\pi$, and a summed cohesion term would grow with swarm size and saturate the turn rate. Second, the cohesion weight fades out as the robot approaches its own final goal,
+\begin{equation}
+f_i = \operatorname{clip}\!\left(\frac{\|g_i-\hat p_i\| - r^\star}{1.5\,r^\star},\ 0,\ 1\right),
+\end{equation}
+so a robot is not held back by its mates at the end of its trip (Figure~\ref{fig:sw-pgutil}b). Third, the law is evaluated on beliefs: estimated positions $\hat p$ and the filtered heading \eqref{eq:sw-heading}. A solo robot has no neighbours and follows the goal term alone. When keep-out regions are present, a barrier $w_T(1/d_b - 1/15)$ on the distance $d_b$ to the region and a tangential vortex term steer around them; they are not active in the experiments of this chapter. The speed is constant, $v_i = v_c$, except on the final leg, where a smooth stop $v_i = v_c\,s^2(3-2s)$, $s = d/8$~m, is applied inside 8~m of the goal. The gains are listed in Table~\ref{tab:sw-gains}.
+
+Without the look-ahead, the fade and the averaging, the pairwise terms would be identical in $u_i$ and $u_j$ and the utilities would form an exact potential game with potential $\sum_i w_g\cos(\angle\hat g^w_i-\theta_i) - \sum_{i<j}[w_I(d_{ij}-r^\star)^2 + w_c(d_{\min}-d_{ij})_+^2]$, so that each robot's improvement also improves the team potential \parencite{monderer1996potential}. The implemented law keeps this structure but trades exactness for bounded turn rates at any swarm size, so we use it as potential-game-based gradient play rather than relying on the exact convergence guarantee.
+
+\begin{table}[htbp]
+\centering
+\caption{Formation-controller gains.}
+\label{tab:sw-gains}
+\small
+\begin{tabular}{@{}llr@{}}
+\toprule
+Role & Symbol & Value\\\midrule
+Goal alignment & $w_g$ & 2.5\\
+Cohesion weight / formation distance & $w_I$, $r^\star$ & 0.3, 27~m\\
+Collision weight / minimum distance & $w_c$, $d_{\min}$ & 1.0, 10~m\\
+Step size / turn-rate limit & $\eta$, $\omega_{\max}$ & 0.5, $25^\circ$/s\\
+Look-ahead / neighbour radius & $\ell$, $R_s$ & 1~m, 50~m\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figs/swarm/impl_pg_utility.png}
+\caption{Terms of the formation utility. (a) Pairwise cohesion and collision terms as a function of the predicted distance to a swarm-mate. (b) The cohesion weight fades to zero between $2.5r^\star$ and $r^\star$ from the robot's own goal.}
+\label{fig:sw-pgutil}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\begin{subfigure}[b]{0.48\textwidth}\includegraphics[width=\linewidth]{figs/swarm/sw_pg_frame.jpg}\caption{Formation moving to a goal region.}\end{subfigure}\hfill
+\begin{subfigure}[b]{0.48\textwidth}\includegraphics[width=\linewidth]{figs/swarm/sw_pg_route.jpg}\caption{Formation following landmark waypoints.}\end{subfigure}
+\caption{Potential-game formation control.}
+\label{fig:sw-pg}
+\end{figure}
+
+% ---------------------------------------------------------------------
+\subsection{Path Planning}\label{sec:sw-planning}
+
+Routes are planned on a graph whose nodes are the planning start, the landmarks and the goal,
+\begin{equation}
+\mathcal V = \{\hat p\}\cup\{\ell_k\}_{k=1}^M\cup\{g\}, \qquad
+\mathcal E = \{(u,v): \|u-v\|\le d_{\max}\}, \qquad w(u,v) = \|u-v\|,
+\end{equation}
+with $d_{\max}=500$~m. Dijkstra's algorithm \parencite{dijkstra1959note} returns the shortest path
+\begin{equation}
+\pi^\star = \arg\min_{\pi:\,\hat p\to g}\ \sum_k w(\pi_k,\pi_{k+1}).
+\end{equation}
+Because every hop is at most $d_{\max}$ and every intermediate node is a landmark, the route bounds the distance flown between possible position fixes. A direct edge to the goal is used when it is within $d_{\max}$, so a robot near its goal does not detour through a landmark; if no path exists, the robot flies straight to its goal. Figure~\ref{fig:sw-planner} shows the planner on one map.
+
+\paragraph{Following a route.} The waypoints $w_1,w_2,\dots$ of the route are followed in order. The index advances while
+\begin{equation}
+\|\hat p_i - w_k\| < 30~\text{m} \quad\text{or}\quad \|p_i - w_k\| < 35~\text{m},
+\end{equation}
+where the second, true-position test models the robot recognising the landmark when it reaches it, and prevents a robot with a poor estimate from circling a waypoint it has already passed. The waypoint is the target of the goal term in \eqref{eq:sw-utility}; a solo robot on its final leg steers directly to its goal. A robot has arrived when $\|\hat p_i - g_i\|\le 3$~m or $\|p_i-g_i\|\le 9$~m; on arrival it leaves its swarm and stops.
+
+\paragraph{Swarm routes and replanning.} A swarm flies one shared route. Whenever a swarm is created or gains a member, it replans from the estimated position of its first member to the mean goal $\bar g_s$ of its members, and every member follows the new route; the first waypoint is skipped if a member is already within 150~m of it. A robot that leaves replans from its own estimate to its own goal, and if the swarm is reduced to one robot, that robot does the same. A swarm therefore trades a detour for shared fixes: members with different goals fly toward the mean goal until the decision rule lets them peel off.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\linewidth]{figs/swarm/impl_planner.png}
+\caption{Landmark-hop planning with the simulator's planner. Robots A and B start together with different goals. Dashed: their solo routes; solid: the shared swarm route to the mean goal $\bar g$. Every hop is at most 500~m and ends at a landmark.}
+\label{fig:sw-planner}
+\end{figure}
+
+% =====================================================================
+\section{The Cooperation Decision}\label{sec:sw-decision}
+
+The decision module answers two questions for each robot at each step: a member asks whether to leave its swarm, and a solo robot asks whether to join one. Partner selection is \emph{not} part of the decision: when a robot joins, it always joins the reachable swarm with the largest alignment \eqref{eq:sw-align}, because a single binary output cannot name a swarm. Arrival release, connectivity, cooldowns and merging rules are also shared. This section describes the threshold heuristic and then the learned policy.
+
+\subsection{Heuristic: Goal-Alignment Gates}\label{sec:sw-heuristic}
+
+The heuristic compares the alignment \eqref{eq:sw-align} with two thresholds:
+\begin{align}
+\text{member } i \text{ leaves} \quad&\Longleftrightarrow\quad a_i(s_i) < \gamma_{\text{stay}},\\
+\text{solo robot } i \text{ joins } s^\star = \arg\max_{s\in\mathcal S_i} a_i(s) \quad&\Longleftrightarrow\quad a_i(s^\star) > \gamma_{\text{join}},
+\end{align}
+and two swarms $s$ and $t$ merge only if every member clears the join threshold with respect to the combined mean goal, $a_m(s\cup t)>\gamma_{\text{join}}$ for all $m\in s\cup t$. Checking every member, rather than one robot as in a solo join, prevents a merge that would immediately shed half of its members. The default thresholds are $\gamma_{\text{join}}/\gamma_{\text{stay}} = 0.95/0.70$, that is, a robot joins a swarm heading within $18.2^\circ$ of its own goal direction and stays while the swarm is within $45.6^\circ$ (Figure~\ref{fig:sw-gate}). Since $\gamma_{\text{join}}>\gamma_{\text{stay}}$, it is easier to stay than to join, which together with the cooldowns prevents rapid switching. In the experiments the thresholds are also tuned by grid search on separate maps; the best single setting on our maps is $0.85/0.70$.
+
+The gate is simple and effective, but it uses two fixed numbers for every map and looks only at directions. It never uses the robot's own uncertainty, the landmarks ahead, how long a route is shared or how many robots are nearby.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figs/swarm/impl_gate.png}
+\caption{The heuristic gate with the default thresholds. (a) Cones around the direction to the robot's own goal: a solo robot joins swarms whose mean goal lies in the inner cone, and a member stays while it lies in the outer cone. (b) The band between the two thresholds provides hysteresis.}
+\label{fig:sw-gate}
+\end{figure}
+
+\subsection{Learned Policy}\label{sec:sw-rl}
+
+The learned decision replaces only the two threshold tests. Its output is a per-robot ``cooperate or solo'' bit that the same membership manager acts on.
+
+\subsubsection{Multi-agent formulation}
+
+The decision problem is a decentralized partially observable Markov decision process. At each step robot $i$ receives a local observation $o_i$, chooses $a_i \in \{\text{cooperate}, \text{solo}\}$, and receives the per-robot reward
+\begin{equation}
+r_{i,t} = -\,c_t\, \Delta t \;-\; c_P \operatorname{tr}(P_{i,t})\, \Delta t \;-\; c_s\, \mathbf{1}[\text{robot $i$ changed between solo and swarm}],
+\label{eq:sw-reward}
+\end{equation}
+the discrete form of \eqref{eq:sw-cost}, with no goal bonus and zero reward after arrival. The weights are $c_t = 0.4$~s$^{-1}$, $c_P = 1/630$~m$^{-2}$s$^{-1}$ and $c_s = 0.2$. With these weights the covariance cost equals the time cost when $\operatorname{tr}P_i = 0.4\times630 = 252$~m$^2$, a standard deviation of about 16~m. The switch cost is charged only for real transitions the robot could have caused; arrival releases and merges are not charged. The covariance weight is four times that of an earlier design; with the lower weight the learned policy mostly flew solo, so the larger weight is what makes cooperation worth learning. Each robot maximizes its own return
+\begin{equation}
+J_i(\theta) = \mathbb E_{\pi_\theta}\Big[\sum_t \gamma^t r_{i,t}\Big], \qquad \gamma = 0.999,
+\end{equation}
+and policies are compared by the episode cost with this weight, denoted phys\_4x (higher, that is less negative, is better), together with arrival time and true root-mean-square position error.
+
+The bit acts on the manager as follows. A member that outputs \emph{solo} leaves its swarm (subject to its cooldown). A solo robot that outputs \emph{cooperate} joins the best-aligned reachable swarm, with two differences from the heuristic: there is no alignment threshold, so the policy alone decides when to join, and joining requires consent, that is, every member of the target swarm must also output \emph{cooperate}. Merges likewise require all members of both swarms to cooperate. The robot's action is relevant only when it is in a swarm or another robot that has not arrived is within $R_s$; on other steps it has no effect.
+
+We use centralized training with decentralized execution \parencite{lowe2017maddpg} and the MAPPO algorithm \parencite{yu2022mappo}, a multi-agent form of proximal policy optimization \parencite{schulman2017ppo} with generalized advantage estimation \parencite{schulman2016gae}. One actor network is shared by all robots and uses only the robot's local observation, so it can be deployed on any number of robots. A centralized critic, used only during training, estimates a value per robot (Figure~\ref{fig:sw-ctde}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  b/.style={draw=black!65,thick,rounded corners=3pt,align=center,text width=2.75cm,minimum height=1.1cm,font=\footnotesize},
+  arr/.style={-{Stealth[length=5pt]},thick}]
+\node[font=\footnotesize\bfseries,anchor=west] at (-1.3,1.0) {Execution: every robot, every step};
+\node[b] (o)  at (0,0)    {\textbf{Observation}\\$o_i\in\mathbb R^{16}$, local};
+\node[b,draw=blue!60!black,very thick] (ac) at (3.55,0) {\textbf{Actor MLP}\\shared by all robots};
+\node[b] (bit) at (7.1,0) {\textbf{Cooperate / solo}\\one bit per robot};
+\node[b] (mg) at (10.65,0)  {\textbf{Membership manager}\\partner, cooldowns, EKF};
+\draw[arr] (o)--(ac); \draw[arr] (ac)--(bit); \draw[arr] (bit)--(mg);
+\node[font=\footnotesize\bfseries,anchor=west] at (-1.3,-1.25) {Training only};
+\node[b] (s)  at (0,-2.2)  {\textbf{Me + others}\\19 + 13 per other};
+\node[b,draw=orange!80!black,very thick] (cr) at (3.55,-2.2) {\textbf{Set critic}\\attention pooling};
+\node[b] (v)  at (7.1,-2.2) {\textbf{Value} $V(s_i)$\\one per robot};
+\node[b] (pp) at (10.65,-2.2) {\textbf{PPO update}\\per-agent GAE};
+\draw[arr] (s)--(cr); \draw[arr] (cr)--(v); \draw[arr] (v)--(pp);
+\draw[arr,dashed] (pp.north west) -- node[below left,font=\footnotesize,pos=0.35]{policy gradient} (ac.south east);
+\end{tikzpicture}
+\caption{Centralized training with decentralized execution. Only the actor runs on the robots; the critic sees privileged information and is discarded after training.}
+\label{fig:sw-ctde}
+\end{figure}
+
+\subsubsection{Actor observations}
+
+The actor receives 16 features chosen to have the same meaning for any team size and map size (Table~\ref{tab:sw-obs}). An earlier version normalized features by the number of robots, the map size and the episode horizon, so the same value would mean something different at 1000 robots. All features are computed from the robot's own estimate and its sensing range. The three route features describe the route the robot would fly if it left now: a Dijkstra plan from its estimate to its goal is computed, every landmark within $R_\ell$ of the route polyline is projected onto it, and the arc-length positions of these projections give the distance to the first fix, the longest stretch without a fix and the number of fixes (Figure~\ref{fig:sw-routefeat}). The route is recomputed every 10 steps and on every membership change.
+
+\begin{table}[htbp]
+\centering
+\caption{Actor observation (16 features). $d_i=\|g_i-\hat p_i\|$, $d_{i,0}$ is the initial distance and ``nearest'' is the nearest robot within $R_s$ that has not arrived.}
+\label{tab:sw-obs}
+\small
+\begin{tabularx}{\textwidth}{@{}r>{\raggedright\arraybackslash}p{3.1cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\# & Feature & Definition\\\midrule
+\multicolumn{3}{@{}l}{\textit{Own state}}\\
+1 & uncertainty & $\ln(1+\operatorname{tr}P_i)/7$\\
+2 & goal distance & $\min(d_i/1000~\text{m},\,3)$\\
+3 & goal alignment & cosine of the angle between the filtered heading and the direction to the goal\\
+10 & progress & $\operatorname{clip}(1-d_i/d_{i,0},0,1)$\\
+11 & arrived & 1 once at the goal\\
+\multicolumn{3}{@{}l}{\textit{Neighbours}}\\
+4 & neighbour alignment & cosine between own measured heading and the direction to the nearest robot\\
+5 & goal agreement & cosine between own goal direction and the nearest robot's goal direction\\
+9 & neighbour count & number of robots within $R_s$, capped at 10, divided by 10\\
+\multicolumn{3}{@{}l}{\textit{Swarm}}\\
+6 & in swarm & 0 or 1\\
+7 & swarm mean alignment & cosine between own goal direction and the mean goal direction of the other members\\
+8 & time in swarm & steps in the current swarm / 100, capped at 2\\
+12 & swarm size & members / 10, capped at 1\\
+13 & swarm heading vs.\ goal & cosine between the mean member heading and own goal direction\\
+\multicolumn{3}{@{}l}{\textit{Route if flying solo}}\\
+14 & distance to first fix & arc length to the first landmark within $R_\ell$ of the route / 300~m, capped at 3\\
+15 & longest gap & longest stretch of route without a landmark / 300~m, capped at 3\\
+16 & landmarks on route & number of landmarks within $R_\ell$ of the route / 10, capped at 1\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figs/swarm/impl_route_features.png}
+\caption{Route features of the actor, computed with the simulator's code. (a) Dijkstra route from the robot's estimate to its goal; landmarks within 60~m of the route (dark) count as fixes. (b) Arc-length positions of the fixes give the distance to the first fix, the longest gap and the number of fixes.}
+\label{fig:sw-routefeat}
+\end{figure}
+
+\subsubsection{Actor architecture}
+
+The actor is a multilayer perceptron with two hidden layers of 128 units and $\tanh$ activations, followed by a linear layer that outputs two logits (Figure~\ref{fig:sw-actor}):
+\begin{equation}
+\pi_\theta(\cdot\mid o_i) = \operatorname{softmax}\Big(W_3\tanh\big(W_2\tanh(W_1 o_i + b_1) + b_2\big) + b_3\Big),
+\end{equation}
+with $W_1\in\mathbb R^{128\times16}$, $W_2\in\mathbb R^{128\times128}$ and $W_3\in\mathbb R^{2\times128}$. It has 18{,}946 parameters. The hidden layers are initialized orthogonally with gain $\sqrt2$ and the output layer with gain 0.01, so the initial policy is nearly uniform; the output bias is initialized to $[0.35,\,0.05]$, which makes the initial probability of cooperating 0.57. The two outputs are the logits of a categorical distribution over \{cooperate, solo\}; actions are sampled from it during training. The same network is evaluated independently by every robot, and nothing in its input depends on the number of robots, so it runs unchanged on any team size.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  n/.style={draw=black!65,thick,rounded corners=3pt,align=center,minimum width=1.9cm,minimum height=1.2cm,font=\footnotesize},
+  arr/.style={-{Stealth[length=5pt]},thick}]
+\node[n] (i) at (0,0) {$o_i$\\16};
+\node[n] (h1) at (2.6,0) {linear + $\tanh$\\128};
+\node[n] (h2) at (5.2,0) {linear + $\tanh$\\128};
+\node[n] (lg) at (7.8,0) {linear\\2 logits};
+\node[n,draw=black,very thick] (pi) at (10.4,0) {softmax\\$\pi(\text{coop}),\pi(\text{solo})$};
+\draw[arr] (i)--(h1); \draw[arr] (h1)--(h2); \draw[arr] (h2)--(lg); \draw[arr] (lg)--(pi);
+\node[font=\scriptsize,black!60] at (1.3,-0.95) {2{,}176};
+\node[font=\scriptsize,black!60] at (3.9,-0.95) {16{,}512};
+\node[font=\scriptsize,black!60] at (6.5,-0.95) {258};
+\node[font=\scriptsize,black!60,anchor=west] at (-1.0,-1.45) {parameters per layer; total 18{,}946};
+\end{tikzpicture}
+\caption{Actor network, shared by all robots and run on board.}
+\label{fig:sw-actor}
+\end{figure}
+
+\subsubsection{Set critic}
+
+The first critic concatenated the features of exactly 12 robots into a 144-dimensional vector, rolled so that the evaluated robot came first. It could not be used with any other team size, and its output changed when the other robots were reordered. It was replaced by an egocentric set critic (Figure~\ref{fig:sw-critic}) whose input for robot $i$ is one block for the robot itself and one block for each other robot.
+
+\paragraph{Inputs.} The own block $s_o\in\mathbb R^{19}$ contains the 16 actor features and three privileged, training-only quantities: the true position error $\|\hat p_i-p_i\|/50$, the true distance to goal $/1000$ and the elapsed time divided by the horizon. Each other robot $j$ is described by $s_j\in\mathbb R^{13}$, expressed in my frame, with the origin at my true position and the $x$-axis toward my goal: relative position $/100$, distance $/50$, heading $(\cos,\sin)$, goal direction (two components), goal distance $/1000$, $\ln(1+\operatorname{tr}P_j)/7$, and flags for same swarm, in a swarm, arrived and valid slot.
+
+\paragraph{Network.} Two encoders, each a two-layer $\tanh$ network with 64 units, embed the blocks, $e_o = \phi_o(s_o)$ and $e_j = \phi_x(s_j)$, with $\phi_x$ shared by all other robots. Attention pooling \parencite{vaswani2017attention} uses the own embedding as the query,
+\begin{equation}
+q = W_q e_o,\quad k_j = W_k e_j,\quad v_j = W_v e_j,\qquad
+\alpha_j = \frac{m_j \exp\!\big(q^\top k_j/\sqrt{64}\big)}{\sum_l m_l \exp\!\big(q^\top k_l/\sqrt{64}\big)},\qquad
+a = \sum_j \alpha_j v_j,
+\end{equation}
+where $m_j = \mathbf 1[\text{valid}_j \wedge \neg\text{arrived}_j]$ masks out arrived robots and empty slots. A masked mean pool \parencite{zaheer2017deepsets}, $\mu = \sum_j m_j e_j / \sum_j m_j$, adds the average of the other robots. The value is
+\begin{equation}
+V(s_i) = \psi\big([\,e_o;\ a;\ \mu\,]\big),
+\end{equation}
+where $\psi$ maps the 192-dimensional concatenation through 128 $\tanh$ units to one output. Attention lets the critic weight the few robots that matter to robot $i$, typically its swarm-mates and nearby robots, while the mean pool summarizes the rest. Both pooling operations are invariant to the ordering of the other robots and defined for any number of them, so one critic trains on 12 or 20 robots.
+
+\paragraph{Size.} The own encoder has 5{,}440 parameters, the shared encoder 5{,}056, the three attention projections 12{,}480 and the head 24{,}833, for a total of 47{,}809. The set critic reached heuristic-level evaluation scores in 566k training steps, compared with 1.3M for the rolled critic.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figs/swarm/sw_set_critic_architecture.jpg}
+\caption{The egocentric set critic. The same network is evaluated once per robot during training only.}
+\label{fig:sw-critic}
+\end{figure}
+
+\subsubsection{Training}
+
+\paragraph{Advantages.} Advantages are computed by generalized advantage estimation along each robot's own trajectory, not along the interleaved list of all robots:
+\begin{equation}
+\delta_t = r_t + \gamma V(s_{t+1}) - V(s_t), \qquad
+\hat A_t = \delta_t + \gamma\lambda\,(1-d_t)\,\hat A_{t+1},
+\end{equation}
+with $\gamma = 0.999$ and $\lambda=0.995$, since a trip lasts hundreds of steps. The boundary value depends on why the trajectory ended:
+\begin{equation}
+V(s_{T+1}) = \begin{cases} 0 & \text{the robot arrived (no further cost)},\\ V(s_T) & \text{the episode was cut by the time limit.}\end{cases}
+\end{equation}
+Without the second case the time limit looks like a free exit, and not arriving is never punished.
+
+\paragraph{Losses.} The actor minimizes the clipped surrogate loss
+\begin{multline}
+L(\theta) = -\,\mathbb E_t\Big[\rho_t\,\min\big(r_t(\theta)\hat A_t,\ \operatorname{clip}(r_t(\theta),1-\epsilon,1+\epsilon)\hat A_t\big)\Big]\\ - c_H\,\mathbb E_t\big[\rho_t\,\mathcal H[\pi_\theta(\cdot\mid o_t)]\big],
+\end{multline}
+with the probability ratio $r_t(\theta) = \pi_\theta(a_t\mid o_t)/\pi_{\theta_{\text{old}}}(a_t\mid o_t)$ and normalized advantages, where the relevance mask $\rho_t$ keeps only steps on which the action can change something, that is, the robot is in a swarm or another robot that has not arrived is within $R_s$. On other steps the action has no effect, and including them pushes the policy toward noise. The critic is trained on all steps with a Huber loss on the return target $\hat A_t + V_{\text{old}}(s_t)$. Both networks are trained with Adam, and each epoch is stopped early once the approximate KL divergence exceeds $1.5\times$ the target of 0.01. Table~\ref{tab:sw-hyper} lists the hyperparameters.
+
+\begin{table}[htbp]
+\centering
+\caption{MAPPO hyperparameters.}
+\label{tab:sw-hyper}
+\small
+\begin{tabular}{@{}lr@{}}
+\toprule
+Setting & Value\\\midrule
+Discount $\gamma$ / GAE $\lambda$ & 0.999 / 0.995\\
+Clip range $\epsilon$ & 0.2\\
+Learning rate, actor and critic (Adam) & $3\times10^{-4}$, linearly decayed to 50\%\\
+Target KL (early stop at $1.5\times$) & 0.01\\
+Rollout & 6 environments $\times$ 160 steps\\
+Minibatch / epochs & 256 / 4\\
+Entropy coefficient $c_H$ & 0.003 $\to$ 0.001\\
+Value-loss coefficient / gradient-norm clip & 0.5 / 0.5\\
+Training budget & 4M agent-steps\\
+Checkpoint selection & best mean of the last 3 evaluations\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Diagnosis and fixes.} Diagnosis of early runs showed that the critic learned well (explained variance 0.98) while the actor barely changed: the approximate KL divergence per update was $3\times10^{-4}$ and the clip fraction 0.005, and the policy entropy stayed near its maximum. The fixes were: (i) larger policy steps, with learning rate $3\times10^{-4}$, clip range 0.2 and an early stop of each epoch at a KL divergence of 0.01; (ii) the relevance mask on the actor loss and entropy; (iii) bootstrapping with $V(s_T)$ at the episode time limit instead of treating it as terminal, which had made a reward collapse to always swarming possible; (iv) selecting the best checkpoint on the mean of the last three evaluations; and (v) randomizing landmark spacing per episode. After the fixes the KL per update was 0.001--0.003 and the evaluation score still improved at 3M steps.
+
+\paragraph{Training maps.} The first policies were trained on 12 robots on the random-route layout. The mixed-map policies of Section~\ref{sec:sw-results} are trained with 20 robots, and each episode is drawn as an east--west random-route map (35\%), an any-direction map (35\%) or a flows map at 1.0--1.5$\times$ scale (30\%), with landmark spacing drawn from 320--1200~m (450--1200~m on flows maps) and a horizon of 700~s, or $1100\times$scale~s on flows maps. Checkpoints are selected on fixed held-out maps of each type.
+
+% =====================================================================
+\section{Results}\label{sec:sw-results}
+
+\subsection{Conic Layout Ablation}
+
+Table~\ref{tab:sw-conic} reports a staged ablation on the conic layout with the corrected filter. A0 is the earlier recipe, A replaces the critic, B adds the new actor inputs and C uses the physical reward. The best learned policy is within one or two standard errors of the heuristic and never above it. On this layout all robots head in the same general direction, which leaves little room for a better decision.
+
+\begin{table}[htbp]
+\centering
+\caption{Conic layout ablation (8 maps $\times$ 2 noise seeds; standard error about 1--3 for phys\_1x and 4--8 for phys\_4x; higher is better).}
+\label{tab:sw-conic}
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Policy & Arrival (s) & Error (m) & phys\_1x & phys\_4x\\\midrule
+Heuristic & 333.9 & 9.3 & $-145.3$ & $-180.6$\\
+A: set critic & 344.0 & 10.0 & $-149.6$ & $-185.6$\\
+A0: earlier critic & 350.4 & 9.8 & $-152.3$ & $-188.7$\\
+B: + new inputs & 339.7 & 10.6 & $-150.0$ & $-192.6$\\
+C: + physical reward & 358.7 & 9.8 & $-155.8$ & $-192.7$\\
+Always solo & 311.5 & 19.9 & $-177.2$ & $-335.0$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Random Routes}
+
+On held-out random-route maps (12 robots, paired comparison over 12 maps $\times$ 2 seeds), the learned policy scores $-234.2$ against $-235.3$ for a heuristic tuned by a $3\times3$ threshold sweep, a difference of $+1.1 \pm 2.5$. It clearly outperforms the default heuristic ($-246.9$) and always flying solo ($-258.8$). The policy learns join and stay behaviour from the reward alone. Per robot, the comparison with the tuned heuristic shows no systematic pattern, while the comparison with always-solo shows the expected trade: up to 6~m better localization for up to 30~s of extra travel time (Figure~\ref{fig:sw-perrobot}).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figs/swarm/sw_tradeoff_per_robot.jpg}
+\caption{Per-robot differences on held-out maps. Left: learned policy versus tuned heuristic. Right: learned policy versus always solo.}
+\label{fig:sw-perrobot}
+\end{figure}
+
+\subsection{Generalization to Larger Teams}
+
+The 12-robot policy, never retrained, was run on 50, 100 and 200 robots, larger arenas, double density, sparse landmarks and no landmarks (Figure~\ref{fig:sw-general}). On any-direction maps it scores above the heuristic tuned for east--west routes in 10 of 12 map pairs, with 0.5--4.5~m less error, but it arrives 8--52~s later and spends 29--45\% of the time in a swarm compared with 13--32\% for the heuristic. On sparse maps 1.5--2\% of its robots did not reach their goals.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figs/swarm/sw_generalization_summary.jpg}
+\caption{Generalization of the 12-robot policy to 50--200 robots and other map types (mean of two unseen maps; bars show the range).}
+\label{fig:sw-general}
+\end{figure}
+
+\subsection{Is the Learned Policy Making Better Decisions?}
+
+The generalization result raises a question: was the policy making better decisions, or only choosing a different point on the trade-off between time and accuracy? A heuristic with looser thresholds also swarms more. Three tests address this.
+
+\paragraph{Test 1: threshold sweep.} The heuristic was run with six threshold settings on the same maps as the policy (Figure~\ref{fig:sw-pareto}). On 50-robot any-direction maps the policy lies where a loosened heuristic lies, so its advantage came from swarming more rather than from better choices. On the 60-robot flows map the policy is dominated: the 0.50/0.50 heuristic is 46~s faster and 1.5~m more accurate, because the policy never saw trips of 3~km or swarms this large in training.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.9\linewidth]{figs/swarm/sw_pareto_rl_vs_heuristic_sweep.jpg}
+\caption{Learned policy against every heuristic threshold setting on the same maps (lower-left is better).}
+\label{fig:sw-pareto}
+\end{figure}
+
+\paragraph{Test 2: does extra information help?} To measure how much any decision could gain, the heuristic was rebuilt with optional rules that use extra information: own uncertainty, landmark gaps ahead, partner uncertainty, the length of the shared route, and choosing the best-localized swarm. With all options off it reproduces the original gate. Every rule was tuned on 4 maps and tested on 8 new maps $\times$ 2 seeds (Figure~\ref{fig:sw-info}). The best information rule is at most about $+3$ above the best re-tuned threshold, within noise, and the learned policy is equal or worse. Joining only when lost loses 14--18 points, because swarming works by preventing error growth while only landmarks remove error already accumulated. Partner-quality rules lose about 5 points, because identical sensors make differences in partner uncertainty mostly noise. Re-tuning the threshold for each map type gains 12.5 points on sparse any-direction maps, which is the gain the learned policy had been capturing. Even choosing the best threshold for each map in hindsight gains only about 1 point.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figs/swarm/sw_info_value_heldout.jpg}
+\caption{Held-out difference in phys\_4x relative to the best re-tuned threshold for the tuned threshold, the best information rule and the learned policy.}
+\label{fig:sw-info}
+\end{figure}
+
+On a large sparse map (5.4~km $\times$ 3.6~km, 60 robots, trips of 2.5--4.5~km, landmarks about 1~km apart), never joining is 418 points worse than the tuned heuristic, so swarming is clearly valuable there; yet re-tuning again selects the same threshold, and the best information rule scores $-17 \pm 12$. The 12-robot policy scores $-309$, arriving 225~s later with 6\% of robots missing their goals, because it is far outside its training distribution.
+
+\paragraph{Test 3: one policy for every map type.} Finally, policies were trained on a mixture of east--west, any-direction and flows maps with 20 robots and compared on held-out maps against the best single fixed threshold, chosen on separate tuning maps, and against an oracle that knows the map type and uses that type's best threshold (Figure~\ref{fig:sw-mixed}). Knowing the map type gains almost nothing here (about 0). The mixed-map policy initialized from the 12-robot policy scores $+10.4 \pm 3.4$ above the best single threshold on any-direction maps, winning 11 of 12 paired comparisons, and $+12.7 \pm 10.9$ averaged over map types; the flows map has high variance.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.9\linewidth]{figs/swarm/sw_mixed_heldout.jpg}
+\caption{Held-out comparison of mixed-map policies against the best single fixed threshold (20 robots, 6 maps $\times$ 2 seeds per type, paired, $\pm1$ standard error).}
+\label{fig:sw-mixed}
+\end{figure}
+
+% =====================================================================
+\section{Discussion}\label{sec:sw-discussion}
+
+Four conclusions follow. First, a consistent filter is a prerequisite for studying cooperation: an over-confident filter makes swarming look more valuable than it is and can make one policy appear better than another for the wrong reason. Second, swarming is valuable: always flying solo is consistently and sometimes dramatically worse. Third, a scale-free actor with a set critic trained on 12 robots runs on 200 and, trained on a mixture of maps, is at least as good as the best fixed rule without per-deployment tuning. Fourth, with identical robots and a single join-or-solo action, the decision has little headroom: a well-tuned alignment threshold already captures most of the value of swarming, and no extra information tested beats it by more than noise.
+
+The fourth conclusion is a property of the problem, not a failure of learning, and it determines the next steps. A smarter decision can only pay off when robots differ, for example in sensor quality, access to occasional absolute fixes, speed or deadlines, or when the robot has more actions than join and leave, such as choosing which swarm to join, waiting to meet one, or choosing a route with more landmarks. The rule-based headroom test developed here is a cheap way to check whether such a change creates room for a better decision before investing in training. The other limitations are the centralized filter within each swarm, which the decentralized form of collective localization \parencite{roumeliotis2002distributed} could replace, and the zero cross-covariance assumed when a robot joins.
+
+\section{Chapter Summary}\label{sec:sw-summary}
+
+This chapter turned fixed formations into flexible, decentralized ones. Robots with independent goals join and leave swarms based on a per-robot decision, supported by a joint swarm filter built on the collective localization model of Roumeliotis and Bekey, potential-game formation control and landmark-hop planning. Correcting the swarm filter was necessary for meaningful comparisons. A learned decentralized policy matches a sweep-tuned rule, transfers from 12 to 200 robots, and a mixed-map policy outperforms the best single fixed threshold on any-direction maps. The headroom analysis shows that the remaining gains lie in heterogeneous fleets, richer cooperative actions and better estimation, which are the subject of the proposed work in Chapter~\ref{ch:future}.

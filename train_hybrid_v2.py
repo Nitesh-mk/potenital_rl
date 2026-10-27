@@ -40,7 +40,9 @@ from torch.distributions import Categorical
 
 from swarm_image_obs_v2 import (
     ACTOR_CH_V2, CRITIC_CH_V2, VEC_ACTOR_V2, ACTOR_VEC_NAMES_V2)
-from swarm_pettingzoo_env import SwarmParallelEnv
+from swarm_pettingzoo_env import (SwarmParallelEnv, V3_DIM, V3_NAMES,
+                                  CRITIC_OWN_DIM, CRITIC_OTHER_DIM)
+import centralized_ekf_gpt as _ekf_mod
 from train_mappo_hybrid import HybridActor, HybridCritic, _img_t, _vec_t
 from train_mappo_image import _ortho
 from train_and_compare import _one_cluster_regions, _stage_env_kwargs
@@ -85,6 +87,58 @@ class MLPCritic(nn.Module):
 
     def forward(self, vec: torch.Tensor) -> torch.Tensor:
         return self.v(self.net(vec)).squeeze(-1)
+
+class SetCritic(nn.Module):
+    """Permutation-invariant, egocentric critic (2026-10-19 ablation A).
+
+    Input is env.critic_obs(i): [own block | one block per other robot].
+    Every other robot goes through the same encoder; attention (own block as
+    the query) plus a masked mean pool combine them, so the order of the
+    other robots does not matter and the number of them can change.
+    """
+
+    def __init__(self, own_dim: int = CRITIC_OWN_DIM,
+                 oth_dim: int = CRITIC_OTHER_DIM, hidden: int = 64):
+        super().__init__()
+        self.own_dim, self.oth_dim, self.h = int(own_dim), int(oth_dim), int(hidden)
+        self.own = nn.Sequential(nn.Linear(own_dim, hidden), nn.Tanh(),
+                                 nn.Linear(hidden, hidden), nn.Tanh())
+        self.oth = nn.Sequential(nn.Linear(oth_dim, hidden), nn.Tanh(),
+                                 nn.Linear(hidden, hidden), nn.Tanh())
+        self.q = nn.Linear(hidden, hidden)
+        self.k = nn.Linear(hidden, hidden)
+        self.vv = nn.Linear(hidden, hidden)
+        self.head = nn.Sequential(nn.Linear(3 * hidden, 128), nn.Tanh(),
+                                  nn.Linear(128, 1))
+        for m in (self.own, self.oth, self.head):
+            m.apply(lambda mm: _ortho(mm, gain=np.sqrt(2)))
+        _ortho(self.head[-1], gain=1.0)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B = x.shape[0]
+        own = x[:, :self.own_dim]
+        oth = x[:, self.own_dim:].reshape(B, -1, self.oth_dim)
+        # columns: ... same_swarm, in_swarm, arrived, valid
+        mask = (oth[..., -1] > 0.5) & (oth[..., -2] < 0.5)
+        eo = self.own(own)
+        ej = self.oth(oth)
+        q = self.q(eo).unsqueeze(1)
+        sc = (q * self.k(ej)).sum(-1) / np.sqrt(self.h)
+        sc = sc.masked_fill(~mask, -1e9)
+        w = torch.softmax(sc, dim=-1) * mask
+        w = w / w.sum(-1, keepdim=True).clamp_min(1e-9)
+        att = (w.unsqueeze(-1) * self.vv(ej)).sum(1)
+        mf = mask.float().unsqueeze(-1)
+        mean = (ej * mf).sum(1) / mf.sum(1).clamp_min(1.0)
+        return self.head(torch.cat([eo, att, mean], dim=-1)).squeeze(-1)
+
+
+def critic_inputs(env, gvec, idx_of, critic_kind):
+    """Per-agent critic vectors for the agents in idx_of."""
+    if critic_kind == "set":
+        return np.stack([env.critic_obs(i) for i in idx_of]).astype(np.float32)
+    return np.stack([roll_state(gvec, i) for i in idx_of])
+
 
 # Time-averaged mean cov trace of an always-solo policy at dt=1, sense 250
 # (measured by probe_arrival_cov.py). The eval-score yardstick.
@@ -136,7 +190,10 @@ def depot1_kwargs(seed: int, dt: float, sense_radius: float,
                   cov_reward_scale: float = 1.0,
                   goal_bonus: float = 100.0,
                   time_penalty: float = 0.15,
-                  stop_cov_at_arrival: bool = False) -> dict:
+                  stop_cov_at_arrival: bool = False,
+                  critic_kind: str = "rolled",
+                  c_time: float = 0.4, c_cov: float = 1.0 / 630.0,
+                  c_switch: float = 0.2) -> dict:
     stage = dict(DEPOT1_STAGE)
     if landmark_spacing is not None:
         stage["landmark_spacing"] = float(landmark_spacing)
@@ -170,6 +227,10 @@ def depot1_kwargs(seed: int, dt: float, sense_radius: float,
     kw["goal_bonus"] = float(goal_bonus)
     kw["time_penalty"] = float(time_penalty)
     kw["stop_cov_at_arrival"] = bool(stop_cov_at_arrival)
+    kw["critic_kind"] = str(critic_kind)
+    kw["c_time"] = float(c_time)
+    kw["c_cov"] = float(c_cov)
+    kw["c_switch"] = float(c_switch)
     if controller_mode == "interactive_pg":
         kw.update(INTERACTIVE_PG_ENV)
         kw["pg_dt"] = float(dt)
@@ -217,7 +278,12 @@ class V2Buffer:
         self.st_idx, self.st_vec = [], []
         self.actions, self.logp = [], []
         self.rew, self.done, self.val = [], [], []
+        # Value to bootstrap from when a trajectory ends by TIME LIMIT (the
+        # robot is still flying). 0 for real terminals (arrival).
+        self.boot = []
         self.dec_mask = []        # True if this sample's action was live
+        self.rel_mask = []        # True if the action could change anything
+                                  # (neighbour in sense range, or in a swarm)
         self.traj = {}            # (env_idx, agent_i) -> [sample indices]
 
     def push_state(self, img=None) -> int:
@@ -227,7 +293,7 @@ class V2Buffer:
         return len(self.st_img) - 1
 
     def add(self, key, obs_img, obs_vec, st_idx, st_vec, action, logp, value,
-            decision=True):
+            decision=True, relevant=True):
         i = len(self.rew)
         if not self.mlp_only:
             self.obs_img.append(obs_img)
@@ -239,7 +305,9 @@ class V2Buffer:
         self.val.append(value)
         self.rew.append(0.0)
         self.done.append(False)
+        self.boot.append(0.0)
         self.dec_mask.append(bool(decision))
+        self.rel_mask.append(bool(relevant))
         self.traj.setdefault(key, []).append(i)
         return i
 
@@ -258,7 +326,13 @@ def gae_per_agent(buf: V2Buffer, last_vals: dict, gamma: float, lam: float):
             t = idxs[k]
             nxt = lv if k == len(idxs) - 1 else buf.val[idxs[k + 1]]
             d = 1.0 if buf.done[t] else 0.0
-            delta = buf.rew[t] + gamma * nxt * (1.0 - d) - buf.val[t]
+            if d:
+                # Arrival: boot = 0 (no future cost). Time-limit cut-off with
+                # --bootstrap-trunc: boot = V(s_T), the critic's estimate of
+                # the cost the robot would still pay -- otherwise the cap
+                # looks like a free exit and never arriving is not punished.
+                nxt = buf.boot[t]
+            delta = buf.rew[t] + gamma * nxt - buf.val[t]
             g = delta + gamma * lam * (1.0 - d) * g
             adv[t] = g
     return adv
@@ -279,7 +353,8 @@ def within_step_target_std(buf: V2Buffer, ret: np.ndarray) -> float:
 def mappo_update_v2(actor, critic, a_opt, c_opt, buf, last_vals,
                     gamma=0.99, lam=0.95, clip_range=0.2, vf_coef=0.5,
                     ent_coef=0.01, n_epochs=4, batch_size=256,
-                    device="cpu", max_grad_norm=0.5, mlp_only=False):
+                    device="cpu", max_grad_norm=0.5, mlp_only=False,
+                    target_kl=0.0, mask_entropy=False):
     mlp_only = mlp_only or buf.mlp_only
     obs_vec = np.stack(buf.obs_vec, 0).astype(np.float32)
     st_vec = np.stack(buf.st_vec, 0).astype(np.float32)
@@ -287,6 +362,7 @@ def mappo_update_v2(actor, critic, a_opt, c_opt, buf, last_vals,
     old_lp = np.asarray(buf.logp, dtype=np.float32)
     val = np.asarray(buf.val, dtype=np.float32)
     dec_mask = np.asarray(buf.dec_mask, dtype=np.float32)
+    rel_mask = np.asarray(buf.rel_mask, dtype=np.float32)
     if not mlp_only:
         obs_img = np.stack(buf.obs_img, 0)
         st_img_all = np.stack(buf.st_img, 0)
@@ -301,13 +377,19 @@ def mappo_update_v2(actor, critic, a_opt, c_opt, buf, last_vals,
     adv_t = torch.as_tensor(adv_n, device=device)
     ret_t = torch.as_tensor(ret, device=device)
     mask_t = torch.as_tensor(dec_mask, device=device)
+    rel_t = torch.as_tensor(rel_mask, device=device)
 
     n = len(act)
     n_live = max(int(dec_mask.sum()), 1)
     a_losses, c_losses, ents, kls, cfs, rats, agn, cgn = [], [], [], [], [], [], [], []
+    ents_rel = []
+    n_mb_done, early_stop = 0, False
     for _ in range(n_epochs):
+        # One permutation per epoch (the old code drew a fresh permutation per
+        # minibatch, so some samples were used several times and others never).
+        perm = np.random.permutation(n)
         for start in range(0, n, batch_size):
-            idx = np.random.permutation(n)[start:start + batch_size]
+            idx = perm[start:start + batch_size]
             if len(idx) < 2:
                 continue
             vec_b = torch.as_tensor(obs_vec[idx], device=device)
@@ -328,7 +410,19 @@ def mappo_update_v2(actor, critic, a_opt, c_opt, buf, last_vals,
                 ratio * ad,
                 torch.clamp(ratio, 1 - clip_range, 1 + clip_range) * ad)
             a_loss = (surr * m).sum() / m.sum().clamp(min=1)
-            ent = dist.entropy().mean()
+            ent_all = dist.entropy()
+            rm = rel_t[idx]
+            # mask_entropy: the bonus only acts where the action is live and
+            # relevant; elsewhere there is no signal and entropy just floats.
+            ent = ((ent_all * m).sum() / m.sum().clamp(min=1)) if mask_entropy else ent_all.mean()
+            with torch.no_grad():
+                if float(rm.sum()) > 0:
+                    ents_rel.append(float((ent_all * rm).sum() / rm.sum()))
+                kl_mb = float((((ratio - 1.0) - (new_lp - olp_t[idx])) * m).sum()
+                              / m.sum().clamp(min=1))
+            if target_kl and kl_mb > 1.5 * target_kl:
+                early_stop = True      # policy moved enough this update
+                break
 
             # Critic loss: train on ALL steps (the value function must
             # predict returns regardless of whether the action mattered).
@@ -349,6 +443,7 @@ def mappo_update_v2(actor, critic, a_opt, c_opt, buf, last_vals,
             cgn.append(float(nn.utils.clip_grad_norm_(critic.parameters(), max_grad_norm)))
             a_opt.step()
             c_opt.step()
+            n_mb_done += 1
             with torch.no_grad():
                 lr_ = new_lp - olp_t[idx]
                 kls.append(float(((ratio - 1.0) - lr_).mean().item()))
@@ -357,15 +452,24 @@ def mappo_update_v2(actor, critic, a_opt, c_opt, buf, last_vals,
             a_losses.append(float(a_loss.item()))
             c_losses.append(float(c_loss.item()))
             ents.append(float(ent.item()))
+        if early_stop:
+            break
 
     var_y = float(np.var(ret))
     ev = float("nan") if var_y < 1e-12 else 1.0 - float(np.var(ret - val)) / var_y
     return dict(
-        actor_loss=float(np.mean(a_losses)), critic_loss=float(np.mean(c_losses)),
-        entropy=float(np.mean(ents)), explained_var=ev,
-        approx_kl=float(np.mean(kls)), clip_frac=float(np.mean(cfs)),
-        ratio_mean=float(np.mean(rats)),
-        actor_grad_norm=float(np.mean(agn)), critic_grad_norm=float(np.mean(cgn)),
+        actor_loss=float(np.mean(a_losses)) if a_losses else 0.0,
+        critic_loss=float(np.mean(c_losses)) if c_losses else 0.0,
+        entropy=float(np.mean(ents)) if ents else float("nan"),
+        entropy_relevant=float(np.mean(ents_rel)) if ents_rel else float("nan"),
+        explained_var=ev,
+        approx_kl=float(np.mean(kls)) if kls else 0.0,
+        clip_frac=float(np.mean(cfs)) if cfs else 0.0,
+        ratio_mean=float(np.mean(rats)) if rats else 1.0,
+        actor_grad_norm=float(np.mean(agn)) if agn else 0.0,
+        critic_grad_norm=float(np.mean(cgn)) if cgn else 0.0,
+        minibatches_done=n_mb_done, kl_early_stop=float(early_stop),
+        relevant_frac=float(rel_mask.mean()),
         value_mean=float(val.mean()), value_std=float(val.std()),
         return_mean=float(ret.mean()), return_std=float(ret.std()),
         adv_mean_raw=float(adv.mean()), adv_std_raw=float(adv.std()),
@@ -399,7 +503,8 @@ def _pinned_layout_kw(kw: dict) -> dict:
     resample_seed is dropped, which makes _sample_layout deterministic in
     eval_seed -- same cone every eval, still a cone.
     """
-    if kw.get("layout_mode") == "conic":
+    if kw.get("layout_mode") in ("conic", "random_encounter", "random_100",
+                                 "random_100_nolm", "flows", "mixed"):
         return {"resample_seed": False}
     return {"resample_seed": False, "layout_mode": "fixed", "cluster_jitter": 0.0}
 
@@ -444,12 +549,16 @@ def _heuristic_eval_once(kw, map_seed, max_eval_steps, noise_seed):
     cov_sum, n_acc = 0.0, 0
     fixed = bool(kw.get("fixed_horizon", False))
     pre_sum = np.zeros(sim.N); pre_n = np.zeros(sim.N)
+    err2_sum = np.zeros(sim.N); arr_step = np.full(sim.N, float(max_eval_steps)); err_arr = []
     for t in range(max_eval_steps):
         _was = np.array(sim.goal_reached, dtype=bool)
         sim.step()
         _tr = np.array([np.trace(sim.get_cov(i)) for i in range(sim.N)])
+        _e2 = np.sum((sim.get_pos(true=False) - sim.x_true) ** 2, axis=1)
         cov_sum += float(np.mean(_tr))
-        pre_sum[~_was] += _tr[~_was]; pre_n[~_was] += 1
+        pre_sum[~_was] += _tr[~_was]; pre_n[~_was] += 1; err2_sum[~_was] += _e2[~_was]
+        _new = np.array(sim.goal_reached, dtype=bool) & ~_was
+        arr_step[_new] = t + 1; err_arr += list(np.sqrt(_e2[_new]))
         n_acc += 1
         if all(sim.goal_reached):
             finish = min(finish, t + 1)
@@ -457,6 +566,7 @@ def _heuristic_eval_once(kw, map_seed, max_eval_steps, noise_seed):
                 break
     out = _score_sim(sim, finish, cov_sum / max(n_acc, 1))
     out["mean_cov_pre_arrival"] = _pre_arrival(pre_sum, pre_n)
+    out.update(_robot_metrics(pre_sum, pre_n, err2_sum, arr_step, err_arr))
     return out
 
 
@@ -465,6 +575,26 @@ def _pre_arrival(pre_sum, pre_n):
     including its arrival step (robots that never arrive: whole episode)."""
     m = pre_n > 0
     return float(np.mean(pre_sum[m] / pre_n[m])) if m.any() else 0.0
+
+
+def _robot_metrics(pre_sum, pre_n, err2_sum, arr_step, err_arr):
+    """Per-robot mission metrics, averaged over robots (2026-10-19).
+
+    phys_score_1x / _4x: the per-robot 'phys' reward with v16's exchange rate
+    (0.4/s, tr(P)/2520 per s) and with 4x weight on covariance (tr(P)/630),
+    so runs trained on different rewards can be compared on one scale.
+    DNF robots are charged up to the eval horizon.
+    """
+    m = pre_n > 0
+    T_i = arr_step
+    out = dict(
+        mean_arrival_step=float(np.mean(T_i)),
+        rms_err_pre_arrival=float(np.mean(np.sqrt(err2_sum[m] / pre_n[m]))) if m.any() else 0.0,
+        err_at_arrival_median=float(np.median(err_arr)) if len(err_arr) else float("nan"),
+        phys_score_1x=float(-np.mean(0.4 * T_i + pre_sum / 2520.0)),
+        phys_score_4x=float(-np.mean(0.4 * T_i + pre_sum / 630.0)),
+    )
+    return out
 
 
 def _score_sim(sim, finish, mean_cov):
@@ -675,6 +805,7 @@ def _task_eval_once(actor, kw, device, eval_seed, max_eval_steps, noise_seed,
     pre_sum = np.zeros(env.sim.N); pre_n = np.zeros(env.sim.N)
     ep_rew = {a: 0.0 for a in env.possible_agents}
     arr_step = np.full(env.sim.N, float(max_eval_steps))
+    err2_sum = np.zeros(env.sim.N); err_arr = []
     for t in range(max_eval_steps):
         if not env.agents:
             finish = min(finish, t)
@@ -700,8 +831,10 @@ def _task_eval_once(actor, kw, device, eval_seed, max_eval_steps, noise_seed,
         _now = np.array(env.sim.goal_reached, dtype=bool)
         arr_step[_now & ~_was] = t + 1
         _tr = np.array([np.trace(env.sim.get_cov(i)) for i in range(env.sim.N)])
+        _e2 = np.sum((env.sim.get_pos(true=False) - env.sim.x_true) ** 2, axis=1)
+        err_arr += list(np.sqrt(_e2[_now & ~_was]))
         cov_sum += float(np.mean(_tr))
-        pre_sum[~_was] += _tr[~_was]; pre_n[~_was] += 1
+        pre_sum[~_was] += _tr[~_was]; pre_n[~_was] += 1; err2_sum[~_was] += _e2[~_was]
         n_acc += 1
         if all(env.sim.goal_reached):
             finish = min(finish, t + 1)
@@ -722,10 +855,10 @@ def _task_eval_once(actor, kw, device, eval_seed, max_eval_steps, noise_seed,
                mean_cov_pre_arrival=_pre_arrival(pre_sum, pre_n),
                final_cov=final_cov, goals=goals, leaves=leaves,
                n_robots=sim.N)
+    out.update(_robot_metrics(pre_sum, pre_n, err2_sum, arr_step, err_arr))
     if train_reward_eval:
         out["score_evalmatch"] = score
         out["score"] = float(np.mean(list(ep_rew.values())))
-        out["mean_arrival_step"] = float(np.mean(arr_step))
     return out
 
 
@@ -746,11 +879,22 @@ def train(total_timesteps=800_000, n_envs=2, n_steps=96, batch_size=256,
           cov_credit="team", switch_on_real_change=False, actor_vec="v2",
           cov_reward_scale=1.0, goal_bonus=100.0, time_penalty=0.15,
           mlp_only=False,
-          clip_range=0.2, resume_dir=None, bc_pretrain=0,
-          stop_cov_at_arrival=False, eval_train_reward=False):
+          clip_range=0.2, resume_dir=None, bc_pretrain=0, n_robots=None,
+          resume_which="best", start_step=0, best_init=None,
+          stop_cov_at_arrival=False, eval_train_reward=False,
+          consistent_ekf=False, critic_kind="rolled",
+          c_time=0.4, c_cov=1.0 / 630.0, c_switch=0.2,
+          bootstrap_trunc=False, best_smooth=1, landmark_spacing_range=None,
+          critic_lr=None, target_kl=0.0, mask_irrelevant=False):
     os.makedirs(model_dir, exist_ok=True)
+    # Module-level switch read by the sim's DR / EKF code; must be set before
+    # any env (incl. the reference-baseline and eval envs) is created.
+    _ekf_mod.CONSISTENT_EKF = bool(consistent_ekf)
     from swarm_image_obs_v2 import actor_vec_idx, ALL_VEC_NAMES
-    if mlp_only:
+    if mlp_only and actor_vec == "v3":
+        vec_actor_dim = V3_DIM
+        vec_actor_names = V3_NAMES
+    elif mlp_only:
         n_vec = len(ALL_VEC_NAMES)
         vec_idx = tuple(range(n_vec))
         vec_actor_dim = n_vec
@@ -775,7 +919,20 @@ def train(total_timesteps=800_000, n_envs=2, n_steps=96, batch_size=256,
                        cov_reward_scale=float(cov_reward_scale),
                        goal_bonus=float(goal_bonus),
                        time_penalty=float(time_penalty),
-                       mlp_only=bool(mlp_only)), f, indent=2)
+                       mlp_only=bool(mlp_only),
+                       consistent_ekf=bool(consistent_ekf),
+                       critic_kind=str(critic_kind),
+                       reward_mode=str(reward_mode),
+                       c_time=float(c_time), c_cov=float(c_cov),
+                       c_switch=float(c_switch),
+                       bootstrap_trunc=bool(bootstrap_trunc),
+                       best_smooth=int(best_smooth),
+                       layout_mode=str(layout_mode),
+                       landmark_spacing_range=list(landmark_spacing_range or []),
+                       lr=float(lr), critic_lr=float(critic_lr or lr),
+                       clip_range=float(clip_range), target_kl=float(target_kl),
+                       mask_irrelevant=bool(mask_irrelevant),
+                       n_robots=int(n_robots or N_ROBOTS)), f, indent=2)
 
     gains = {}
     if controller_mode == "interactive_pg":
@@ -804,7 +961,11 @@ def train(total_timesteps=800_000, n_envs=2, n_steps=96, batch_size=256,
         print("  pg gains     : " + "  ".join(f"{k}={v:g}" for k, v in gains.items()))
     if mlp_only:
         print(f"  actor        : MLP  {vec_actor_dim}-D {vec_actor_names}")
-        print(f"  critic       : MLP  {VEC_CRITIC_V2}-D agent-rolled")
+        if critic_kind == "set":
+            print(f"  critic       : set/attention  own {CRITIC_OWN_DIM}-D + "
+                  f"{N_ROBOTS - 1} x {CRITIC_OTHER_DIM}-D egocentric others")
+        else:
+            print(f"  critic       : MLP  {VEC_CRITIC_V2}-D agent-rolled")
     else:
         print(f"  actor img    : ({ACTOR_CH_V2}, {actor_size}, {actor_size})  + {vec_actor_dim}-D {vec_actor_names}")
         print(f"  critic img   : ({CRITIC_CH_V2}, {critic_size}, {critic_size}) + {VEC_CRITIC_V2}-D agent-rolled")
@@ -813,6 +974,12 @@ def train(total_timesteps=800_000, n_envs=2, n_steps=96, batch_size=256,
           f"  switch_on_real_change={switch_on_real_change}"
           f"  progress_coef={progress_coef}  switch_penalty={switch_penalty}"
           f"  stop_cov_at_arrival={stop_cov_at_arrival}")
+    print(f"  ablation     : consistent_ekf={consistent_ekf}  critic={critic_kind}"
+          f"  actor_vec={actor_vec}  phys(c_time={c_time:g}, c_cov={c_cov:.6g},"
+          f" c_switch={c_switch:g})  bootstrap_trunc={bootstrap_trunc}"
+          f"  best_smooth={best_smooth}")
+    print(f"  ppo          : actor lr {lr:g}  critic lr {critic_lr or lr:g}  clip {clip_range}"
+          f"  target_kl {target_kl:g}  mask_irrelevant={mask_irrelevant}")
     print(f"  n_envs       : {n_envs}   n_steps: {n_steps}   batch: {batch_size}")
     print(f"  gamma/lam    : {gamma}/{lam}   lr: {lr} -> {lr * (1 - lr_decay):.2e}   vf_coef: {vf_coef}")
     print(f"  device       : {device}")
@@ -846,6 +1013,12 @@ def train(total_timesteps=800_000, n_envs=2, n_steps=96, batch_size=256,
             goal_bonus=goal_bonus,
             time_penalty=time_penalty,
             stop_cov_at_arrival=bool(stop_cov_at_arrival),
+            consistent_ekf=bool(consistent_ekf), critic_kind=str(critic_kind),
+            c_time=float(c_time), c_cov=float(c_cov), c_switch=float(c_switch),
+            bootstrap_trunc=bool(bootstrap_trunc), best_smooth=int(best_smooth),
+            landmark_spacing_range=list(landmark_spacing_range or []),
+            critic_lr=float(critic_lr or lr), target_kl=float(target_kl),
+            mask_irrelevant=bool(mask_irrelevant),
             **{f"pg_{k}": v for k, v in gains.items()},
         ))
         print("  W&B run:", wb.url, flush=True)
@@ -855,7 +1028,8 @@ def train(total_timesteps=800_000, n_envs=2, n_steps=96, batch_size=256,
 
     if mlp_only:
         actor = MLPActor(vec_dim=vec_actor_dim).to(device)
-        critic = MLPCritic(vec_dim=VEC_CRITIC_V2).to(device)
+        critic = (SetCritic().to(device) if critic_kind == "set"
+                  else MLPCritic(vec_dim=VEC_CRITIC_V2).to(device))
     else:
         actor = HybridActor(img_ch=ACTOR_CH_V2, vec_dim=vec_actor_dim).to(device)
         critic = HybridCritic(img_ch=CRITIC_CH_V2, vec_dim=VEC_CRITIC_V2).to(device)
@@ -865,14 +1039,15 @@ def train(total_timesteps=800_000, n_envs=2, n_steps=96, batch_size=256,
           f"total {n_actor_p + n_critic_p:,}", flush=True)
 
     if resume_dir:
-        a_path = os.path.join(resume_dir, "best_actor.pt")
-        c_path = os.path.join(resume_dir, "best_critic.pt")
+        a_path = os.path.join(resume_dir, f"{resume_which}_actor.pt")
+        c_path = os.path.join(resume_dir, f"{resume_which}_critic.pt")
         actor.load_state_dict(torch.load(a_path, map_location=device, weights_only=True))
         critic.load_state_dict(torch.load(c_path, map_location=device, weights_only=True))
-        print(f"  resumed from : {resume_dir} (best checkpoint)", flush=True)
+        print(f"  resumed from : {resume_dir} ({resume_which} checkpoint)", flush=True)
 
+    c_lr0 = float(critic_lr) if critic_lr else float(lr)
     a_opt = torch.optim.Adam(actor.parameters(), lr=lr, eps=1e-5)
-    c_opt = torch.optim.Adam(critic.parameters(), lr=lr, eps=1e-5)
+    c_opt = torch.optim.Adam(critic.parameters(), lr=c_lr0, eps=1e-5)
 
     base_kw = depot1_kwargs(seed, dt, sense_radius, actor_size, critic_size,
                             max_steps, max_uncertainty, w_cov,
@@ -893,9 +1068,16 @@ def train(total_timesteps=800_000, n_envs=2, n_steps=96, batch_size=256,
                             cov_reward_scale=cov_reward_scale,
                             goal_bonus=goal_bonus,
                             time_penalty=time_penalty,
-                            stop_cov_at_arrival=stop_cov_at_arrival)
+                            stop_cov_at_arrival=stop_cov_at_arrival,
+                            critic_kind=critic_kind,
+                            c_time=c_time, c_cov=c_cov, c_switch=c_switch)
     if mlp_only:
         base_kw["obs_kind"] = "vector"
+    if n_robots:
+        base_kw["n_robots"] = int(n_robots)
+    if landmark_spacing_range:
+        base_kw["landmark_spacing_range"] = tuple(float(x) for x in landmark_spacing_range)
+        print(f"  lm spacing   : per-episode U{tuple(landmark_spacing_range)} m", flush=True)
 
     if bc_pretrain > 0 and resume_dir is None:
         print(f"  BC pretraining ({bc_pretrain} episodes) ...", flush=True)
@@ -928,8 +1110,11 @@ def train(total_timesteps=800_000, n_envs=2, n_steps=96, batch_size=256,
                                    mlp_only=mlp_only)
         for nm, r in refs.items():
             print("    %-10s score=%8.1f  goals=%4.1f  cov=%7.1f  finish=%5.0f"
+                  "  | arrival=%.1f  rms_err=%.1f m  phys_1x=%.1f  phys_4x=%.1f"
                   % (nm, r["score"], r["goals"], r["mean_cov"],
-                     r["finish_step"]), flush=True)
+                     r["finish_step"], r["mean_arrival_step"],
+                     r["rms_err_pre_arrival"], r["phys_score_1x"],
+                     r["phys_score_4x"]), flush=True)
 
     envs = [SwarmParallelEnv(seed=seed + 997 * r, **base_kw) for r in range(n_envs)]
     obs_d = [e.reset()[0] for e in envs]
@@ -956,8 +1141,15 @@ def train(total_timesteps=800_000, n_envs=2, n_steps=96, batch_size=256,
     ep_len = [0] * n_envs
     ep_rew_hist, ep_len_hist = [], []
 
-    total_steps, update_count = 0, 0
-    best_score = -float("inf")
+    # --start-step continues an interrupted run: lr / entropy schedules and the
+    # step budget pick up where it stopped. --best-init keeps the old best
+    # checkpoint unless a new eval actually beats it.
+    total_steps, update_count = int(start_step), 0
+    best_score = -float("inf") if best_init is None else float(best_init)
+    if start_step or best_init is not None:
+        print(f"  continuing   : start_step={int(start_step):,}  best_init={best_score}", flush=True)
+    recent_scores = []   # eval history; best = best mean of the last best_smooth
+    n_cut = 0            # robots cut off by the time limit (bootstrapped)
     t0 = time.time()
 
     try:
@@ -987,7 +1179,7 @@ def train(total_timesteps=800_000, n_envs=2, n_steps=96, batch_size=256,
                         s_idx = buf.push_state(st["image"])
                         gvec = st["vec"]
                     idx_of = [int(a.split("_")[1]) for a in ags]
-                    rolled = np.stack([roll_state(gvec, i) for i in idx_of])
+                    rolled = critic_inputs(env, gvec, idx_of, critic_kind)
 
                     if mlp_only:
                         vecs = np.stack([obs_d[ei][a] for a in ags]).astype(np.float32)
@@ -1015,6 +1207,7 @@ def train(total_timesteps=800_000, n_envs=2, n_steps=96, batch_size=256,
                     acts_np = acts_t.cpu().numpy()
 
                     dmask = env.decision_mask()
+                    rmask = env.action_relevance()
                     actions, sample_ids = {}, []
                     for k, a in enumerate(ags):
                         ai = int(acts_np[k])
@@ -1025,16 +1218,33 @@ def train(total_timesteps=800_000, n_envs=2, n_steps=96, batch_size=256,
                                       None if mlp_only else imgs[k],
                                       vecs[k], s_idx,
                                       rolled[k], ai, float(lps[k]), float(vals[k]),
-                                      decision=dmask[idx_of[k]])
+                                      decision=(dmask[idx_of[k]] and
+                                                (rmask[idx_of[k]] or not mask_irrelevant)),
+                                      relevant=rmask[idx_of[k]])
                         sample_ids.append(sid)
 
                     nobs, rewards, terms, truncs, _ = env.step(actions)
+                    cut = []    # robots ended by the time limit, not arrival
                     for k, a in enumerate(ags):
                         r = float(rewards.get(a, 0.0))
                         buf.rew[sample_ids[k]] = r
                         buf.done[sample_ids[k]] = bool(
                             terms.get(a, False) or truncs.get(a, False))
+                        if (bootstrap_trunc and truncs.get(a, False)
+                                and not env._arrived[idx_of[k]]):
+                            cut.append(k)
                         ep_rew[ei] += r
+                    if cut:
+                        if not mlp_only:
+                            raise NotImplementedError("--bootstrap-trunc needs --mlp-only")
+                        gv_end = env.state()
+                        cin = critic_inputs(env, gv_end, [idx_of[k] for k in cut], critic_kind)
+                        with torch.no_grad():
+                            vb = critic(torch.as_tensor(cin, dtype=torch.float32,
+                                                        device=device)).cpu().numpy()
+                        for k, v_ in zip(cut, vb):
+                            buf.boot[sample_ids[k]] = float(v_)
+                        n_cut += len(cut)
                     ep_len[ei] += 1
                     if rewards:
                         step_rew_sum += float(np.mean(list(rewards.values())))
@@ -1075,7 +1285,7 @@ def train(total_timesteps=800_000, n_envs=2, n_steps=96, batch_size=256,
                     st = env.state()
                     gvec = st["vec"]
                 idx_of = [int(a.split("_")[1]) for a in ags]
-                rolled = np.stack([roll_state(gvec, i) for i in idx_of])
+                rolled = critic_inputs(env, gvec, idx_of, critic_kind)
                 with torch.no_grad():
                     if mlp_only:
                         v = critic(
@@ -1096,15 +1306,18 @@ def train(total_timesteps=800_000, n_envs=2, n_steps=96, batch_size=256,
             # ~500k with bit-identical evals for the rest of the run.
             ent_coef = ent_end + (ent_start - ent_end) * (1.0 - progress)
             new_lr = lr * (1.0 - lr_decay * progress)
-            for pg in a_opt.param_groups + c_opt.param_groups:
+            for pg in a_opt.param_groups:
                 pg["lr"] = new_lr
+            for pg in c_opt.param_groups:
+                pg["lr"] = c_lr0 * (1.0 - lr_decay * progress)
 
             stats = mappo_update_v2(
                 actor, critic, a_opt, c_opt, buf, last_vals,
                 gamma=gamma, lam=lam, clip_range=clip_range,
                 vf_coef=vf_coef, ent_coef=ent_coef,
                 n_epochs=n_epochs, batch_size=batch_size, device=device,
-                mlp_only=mlp_only)
+                mlp_only=mlp_only, target_kl=target_kl,
+                mask_entropy=mask_irrelevant)
             update_count += 1
 
             sps = total_steps / max(time.time() - t0, 1e-6)
@@ -1115,12 +1328,13 @@ def train(total_timesteps=800_000, n_envs=2, n_steps=96, batch_size=256,
 
             print("[%s] steps=%8s/%s upd=%4d  ev=%+.3f  kl=%.4f  clip=%.3f  "
                   "critic=%.4f  actor=%+.4f  ep_r=%8.1f  ep_len=%6.0f  "
-                  "solo=%.2f  sps=%.0f" % (
+                  "solo=%.2f  sps=%.0f  cut=%d  H_rel=%.3f  mb=%d" % (
                       datetime.now().strftime("%H:%M:%S"),
                       format(total_steps, ","), format(total_timesteps, ","),
                       update_count, stats["explained_var"], stats["approx_kl"],
                       stats["clip_frac"], stats["critic_loss"], stats["actor_loss"],
-                      mean_ep_r, mean_ep_l, solo_frac, sps), flush=True)
+                      mean_ep_r, mean_ep_l, solo_frac, sps, n_cut,
+                      stats["entropy_relevant"], stats["minibatches_done"]), flush=True)
 
             if wb is not None:
                 log = {f"train/{k}": v for k, v in stats.items()}
@@ -1133,6 +1347,9 @@ def train(total_timesteps=800_000, n_envs=2, n_steps=96, batch_size=256,
                     "train/buffer_size": buf.size(),
                     "train/n_unique_states": 0 if mlp_only else len(buf.st_img),
                     "train/decision_frac": stats.get("decision_frac", 1.0),
+                    "train/n_time_limit_cutoffs": n_cut,
+                    "train/actor_lr": new_lr,
+                    "layout/landmark_spacing": float(np.mean([getattr(e, "episode_landmark_spacing", 0.0) or 0.0 for e in envs])),
                     "swarm/mean_swarm_size": swarm_sz_sum / max(swarm_n, 1),
                     "swarm/frac_in_swarm": in_swarm_sum / max(swarm_n, 1),
                     "layout/n_landmarks": n_lm_sum / max(swarm_n, 1),
@@ -1152,6 +1369,11 @@ def train(total_timesteps=800_000, n_envs=2, n_steps=96, batch_size=256,
                 print("  [EVAL] score=%.1f  goals=%d/%d  cov=%.1f  finish=%d  leaves=%d"
                       % (ev["score"], ev["goals"], ev["n_robots"], ev["mean_cov"],
                          ev["finish_step"], ev["leaves"]), flush=True)
+                print("  [EVAL-mission] arrival=%.1f  rms_err=%.1f m  err@arrival=%.1f m"
+                      "  phys_1x=%.1f  phys_4x=%.1f  trP_pre=%.1f"
+                      % (ev["mean_arrival_step"], ev["rms_err_pre_arrival"],
+                         ev["err_at_arrival_median"], ev["phys_score_1x"],
+                         ev["phys_score_4x"], ev["mean_cov_pre_arrival"]), flush=True)
                 if eval_train_reward:
                     print("  [EVAL-v15] train_reward_score=%.3f  evalmatch_score=%.1f  "
                           "cov_pre_arrival=%.1f  mean_arrival_step=%.1f"
@@ -1167,8 +1389,10 @@ def train(total_timesteps=800_000, n_envs=2, n_steps=96, batch_size=256,
                         for k, v in r.items():
                             log_ev[f"ref_{nm}/{k}"] = v
                     wb.log(log_ev, step=total_steps)
-                if ev["score"] > best_score:
-                    best_score = ev["score"]
+                recent_scores.append(float(ev["score"]))
+                sel = float(np.mean(recent_scores[-max(1, int(best_smooth)):]))
+                if sel > best_score:
+                    best_score = sel
                     torch.save(actor.state_dict(),
                                os.path.join(model_dir, "best_actor.pt"))
                     torch.save(critic.state_dict(),
@@ -1204,6 +1428,16 @@ def main():
     p.add_argument("--n-epochs", type=int, default=4)
     p.add_argument("--lr", type=float, default=2.5e-4)
     p.add_argument("--seed", type=int, default=43)
+    p.add_argument("--resume-which", choices=["best", "latest"], default="best",
+                   help="Which checkpoint --resume-dir loads")
+    p.add_argument("--start-step", type=int, default=0,
+                   help="Agent-steps already done (continue an interrupted run)")
+    p.add_argument("--best-init", type=float, default=None,
+                   help="Best eval score of the interrupted run, so its best "
+                        "checkpoint is only replaced by a better one")
+    p.add_argument("--n-robots", type=int, default=None,
+                   help="Robots per training episode (default 12). Needs --critic set "
+                        "for anything other than 12.")
     p.add_argument("--device", type=str, default="cpu")
     p.add_argument("--model-dir", type=str, default="./models_depot1_v2")
     p.add_argument("--wandb", action="store_true")
@@ -1268,12 +1502,14 @@ def main():
                    help="Run every episode to max_steps instead of retiring "
                         "agents at their goal")
     p.add_argument("--reward-mode", type=str, default="shaped",
-                   choices=["shaped", "evalmatch"],
+                   choices=["shaped", "evalmatch", "phys"],
                    help="'evalmatch' is the eval score as per-step increments")
     p.add_argument("--layout-mode", type=str, default="fixed",
-                   choices=["fixed", "jitter", "random", "conic"],
+                   choices=["fixed", "jitter", "random", "conic", "random_encounter", "random_100",
+                            "random_100_nolm", "flows", "mixed"],
                    help="'jitter' resamples depot/goal corridors and the "
-                        "landmark field every episode; 'conic' resamples the "
+                        "landmark field every episode; 'random_encounter' gives each robot "
+                        "its own random start/goal route (see swarm_pettingzoo_env); 'conic' resamples the "
                         "cone (count/spacing/opening), the single depot's Y "
                         "position and the goal-fan width")
     p.add_argument("--controller", type=str, default="legacy",
@@ -1297,7 +1533,7 @@ def main():
                    help="v14: after a robot arrives its per-robot reward is 0 "
                         "and its trajectory terminates (eval unchanged)")
     p.add_argument("--actor-vec", type=str, default="v2",
-                   choices=["v2", "v2unc", "full"],
+                   choices=["v2", "v2unc", "full", "v3"],
                    help="Scalars the actor sees next to its image: 'v2' the "
                         "5 non-pixel ones, 'v2unc' adds own covariance, "
                         "'full' all 10 incl. the heuristic's alignments")
@@ -1330,6 +1566,39 @@ def main():
                         "select best model by mean per-robot cumulative "
                         "training reward (old evalmatch score logged as "
                         "eval/score_evalmatch)")
+    p.add_argument("--consistent-ekf", action="store_true",
+                   help="2026-10-19 filter fixes: unbiased dead reckoning, "
+                        "odometry from actual displacement, debiased "
+                        "range/bearing conversion, R at the prediction, Q "
+                        "oriented by the prior heading and commanded speed")
+    p.add_argument("--critic", type=str, default="rolled", choices=["rolled", "set"],
+                   help="'rolled' = v16 144-D agent-rolled MLP critic; 'set' = "
+                        "egocentric permutation-invariant attention critic")
+    p.add_argument("--c-time", type=float, default=0.4,
+                   help="phys reward: cost per second until own arrival")
+    p.add_argument("--c-cov", type=float, default=1.0 / 630.0,
+                   help="phys reward: cost per m^2*s of own tr(P) "
+                        "(1/2520 = v16 rate, 1/630 = 4x)")
+    p.add_argument("--c-switch", type=float, default=0.2,
+                   help="phys reward: cost per real join/leave")
+    p.add_argument("--bootstrap-trunc", action="store_true",
+                   help="Robots cut off by the max-steps limit bootstrap from "
+                        "V(s_T) instead of 0 (arrival stays terminal)")
+    p.add_argument("--critic-lr", type=float, default=None,
+                   help="Critic learning rate (default: same as --lr)")
+    p.add_argument("--target-kl", type=float, default=0.0,
+                   help="Stop the PPO epochs once a minibatch's KL exceeds "
+                        "1.5x this (0 = off). ~0.01 is the usual target")
+    p.add_argument("--mask-irrelevant", action="store_true",
+                   help="Actor loss and entropy bonus only on steps where the "
+                        "action can change anything (neighbour within sense "
+                        "radius, or already in a swarm)")
+    p.add_argument("--landmark-spacing-range", type=float, nargs=2, default=None,
+                   metavar=("LO", "HI"),
+                   help="Per-episode landmark spacing drawn from U(LO, HI) m")
+    p.add_argument("--best-smooth", type=int, default=1,
+                   help="Select best_actor on the mean of the last k evals "
+                        "(1 = single eval, the old behaviour)")
     a = p.parse_args()
 
     device = a.device
@@ -1363,10 +1632,17 @@ def main():
           time_penalty=a.time_penalty,
           mlp_only=bool(a.mlp_only),
           clip_range=a.clip_range,
-          resume_dir=a.resume_dir,
+          resume_dir=a.resume_dir, n_robots=a.n_robots,
+          resume_which=a.resume_which, start_step=a.start_step, best_init=a.best_init,
           bc_pretrain=a.bc_pretrain,
           stop_cov_at_arrival=bool(a.stop_cov_at_arrival),
           eval_train_reward=bool(a.eval_train_reward),
+          consistent_ekf=bool(a.consistent_ekf), critic_kind=a.critic,
+          c_time=a.c_time, c_cov=a.c_cov, c_switch=a.c_switch,
+          bootstrap_trunc=bool(a.bootstrap_trunc), best_smooth=a.best_smooth,
+          landmark_spacing_range=a.landmark_spacing_range,
+          critic_lr=a.critic_lr, target_kl=a.target_kl,
+          mask_irrelevant=bool(a.mask_irrelevant),
           pg_gains=({"w_info": a.w_info} if a.w_info is not None else None))
 
 

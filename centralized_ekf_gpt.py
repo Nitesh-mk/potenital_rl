@@ -17,9 +17,56 @@ def skew2():
 J = skew2()
 
 # ---- Paper-consistent noise terms ----
+# Unbiased dead reckoning (2026-10-19). With white heading noise
+# eps ~ N(0, sigma_phi^2), E[cos eps] = exp(-sigma_phi^2/2): at sigma_phi=30 deg
+# the raw step dt*v*[cos phi_m, sin phi_m] covers only 87% of the distance
+# actually travelled, so every DR leg lags the truth along-track (measured:
+# -34 m mean along-track error, solo NEES ~11 instead of 2). With CONSISTENT_EKF
+# the step is divided by k = exp(-sigma_phi^2/2) and Q uses the exact second
+# moments of the rescaled step. False reproduces v1-v20 exactly.
+CONSISTENT_EKF = False
+
+
+def rb_to_xy(r_m, b_m, sigma_b):
+    """Range/bearing -> Cartesian. E[r_m cos b_m] = r cos(b) exp(-sigma_b^2/2),
+    so the raw conversion shrinks every measured vector (3.4% at 15 deg) and
+    the update drags estimates toward whatever is observed. With
+    CONSISTENT_EKF the conversion is debiased (Lerro & Bar-Shalom style)."""
+    g = np.exp(0.5 * sigma_b * sigma_b) if CONSISTENT_EKF else 1.0
+    return g * r_m * np.array([np.cos(b_m), np.sin(b_m)])
+
+
+def R_sensor_cons(r_m, b_m, h_pred, sigma_r, sigma_b):
+    """Sensor R. Legacy evaluates the range/bearing Jacobian at the MEASURED
+    range, so short readings get small R and extra weight -- the update then
+    systematically believes 'closer', which in a moving swarm with unequal
+    member covariances walks the whole formation forward (+24 m along-track
+    drift with robot-robot only). With CONSISTENT_EKF, R is evaluated at the
+    predicted measurement h_pred, as in a standard EKF."""
+    if CONSISTENT_EKF:
+        r_m = float(np.hypot(h_pred[0], h_pred[1]))
+        b_m = float(np.arctan2(h_pred[1], h_pred[0]))
+    return R_sensor_from_range_bearing(r_m, b_m, sigma_r, sigma_b)
+
+
+def dr_step(dt, v_m, phi_m, sigma_phi):
+    """Dead-reckoning position increment for one step."""
+    k = np.exp(-0.5 * sigma_phi * sigma_phi) if CONSISTENT_EKF else 1.0
+    return (dt * v_m / k) * np.array([np.cos(phi_m), np.sin(phi_m)])
+
+
 def Qi_paper(dt, phi_hat, sigma_v, sigma_phi, v_m):
     # Eq. (4) at k=k' [1]
     C = rot2(phi_hat)
+    if CONSISTENT_EKF:
+        s2 = sigma_phi * sigma_phi
+        k2 = np.exp(-s2)
+        e2 = np.exp(-2.0 * s2)
+        var_along = (0.5 * (1.0 + e2) - k2) / k2     # Var(cos eps)/k^2
+        var_cross = 0.5 * (1.0 - e2) / k2            # Var(sin eps)/k^2
+        Qd = np.array([[dt*dt*(sigma_v*sigma_v / k2 + v_m*v_m*var_along), 0.0],
+                       [0.0, dt*dt*v_m*v_m*var_cross]])
+        return C @ Qd @ C.T
     Qd = np.array([[dt*dt*sigma_v*sigma_v, 0.0],
                    [0.0, dt*dt*sigma_phi*sigma_phi*(v_m*v_m)]])
     return C @ Qd @ C.T
@@ -110,7 +157,7 @@ class CentralizedSwarmEKF:
         self.P_cl = np.delete(self.P_cl, [2*ki, 2*ki+1], axis=1)
         return pos, cov
 
-    def propagate(self, v_meas, phi_meas, dt, sigma_v, sigma_phi):
+    def propagate(self, v_meas, phi_meas, dt, sigma_v, sigma_phi, phi_q=None, v_q=None):
         """Propagate all members using measured speed and heading.
         Args:
             v_meas: dict robot_id -> measured speed
@@ -121,10 +168,17 @@ class CentralizedSwarmEKF:
             vm = v_meas[rid]
             pm = phi_meas[rid]
             # Update state (position only)
-            self.x_cl[2*ki]   += dt * vm * np.cos(pm)
-            self.x_cl[2*ki+1] += dt * vm * np.sin(pm)
+            self.x_cl[2*ki:2*ki+2] += dr_step(dt, vm, pm, sigma_phi)
             # Add process noise
-            Q_cl[2*ki:2*ki+2, 2*ki:2*ki+2] = Qi_paper(dt, pm, sigma_v, sigma_phi, vm)
+            # Orient Q with a heading that is independent of this step's
+            # noise (phi_q: prior heading estimate). Orienting it with the
+            # same noisy reading that produced the step's error correlates
+            # error and assigned covariance, and relative updates then walk
+            # the swarm forward (+86 m over 300 steps in a 2-robot test).
+            # Same for speed: v_q is the commanded speed, not the noisy reading.
+            pq = pm if (phi_q is None or not CONSISTENT_EKF) else phi_q[rid]
+            vq = vm if (v_q is None or not CONSISTENT_EKF) else v_q[rid]
+            Q_cl[2*ki:2*ki+2, 2*ki:2*ki+2] = Qi_paper(dt, pq, sigma_v, sigma_phi, vq)
         self.P_cl = self.P_cl + Q_cl
 
     def _apply_one_meas(self, H, z, h_pred, R):
@@ -186,14 +240,14 @@ class CentralizedSwarmEKF:
                 b_true = np.arctan2(d_i[1], d_i[0])
                 r_m = r_true + np.random.randn() * sigma_r_rr
                 b_m = wrap_to_pi(b_true + np.random.randn() * sigma_b_rr)
-                z = np.array([r_m * np.cos(b_m), r_m * np.sin(b_m)])
+                z = rb_to_xy(r_m, b_m, sigma_b_rr)
                 pi_hat = self.x_cl[2 * ki:2 * ki + 2]
                 pj_hat = self.x_cl[2 * kj:2 * kj + 2]
                 h = CiT @ (pj_hat - pi_hat)
                 H = np.zeros((2, M2))
                 H[:, 2 * ki:2 * ki + 2] = -CiT
                 H[:, 2 * kj:2 * kj + 2] = CiT
-                R = R_sensor_from_range_bearing(r_m, b_m, sigma_r_rr, sigma_b_rr)
+                R = R_sensor_cons(r_m, b_m, h, sigma_r_rr, sigma_b_rr)
                 R = R + R_theta_term(h, sigma_phi)
                 self._apply_one_meas(H, z, h, R)
                 n_meas += 1
@@ -211,12 +265,12 @@ class CentralizedSwarmEKF:
                 b_true = np.arctan2(d_i[1], d_i[0])
                 r_m = r_true + np.random.randn() * sigma_r_lm
                 b_m = wrap_to_pi(b_true + np.random.randn() * sigma_b_lm)
-                z = np.array([r_m * np.cos(b_m), r_m * np.sin(b_m)])
+                z = rb_to_xy(r_m, b_m, sigma_b_lm)
                 pi_hat = self.x_cl[2 * ki:2 * ki + 2]
                 h = CiT @ (pL - pi_hat)
                 H = np.zeros((2, M2))
                 H[:, 2 * ki:2 * ki + 2] = -CiT
-                R = R_sensor_from_range_bearing(r_m, b_m, sigma_r_lm, sigma_b_lm)
+                R = R_sensor_cons(r_m, b_m, h, sigma_r_lm, sigma_b_lm)
                 R = R + R_theta_term(h, sigma_phi)
                 self._apply_one_meas(H, z, h, R)
                 n_meas += 1
@@ -247,7 +301,7 @@ class CentralizedSwarmEKF:
                 b_true = np.arctan2(d_i[1], d_i[0])
                 r_m = r_true + np.random.randn() * sigma_r_rr
                 b_m = wrap_to_pi(b_true + np.random.randn() * sigma_b_rr)
-                z_ij = np.array([r_m * np.cos(b_m), r_m * np.sin(b_m)])
+                z_ij = rb_to_xy(r_m, b_m, sigma_b_rr)
                 
                 pi_hat = self.x_cl[2*ki:2*ki+2]
                 pj_hat = self.x_cl[2*kj:2*kj+2]
@@ -278,7 +332,7 @@ class CentralizedSwarmEKF:
                 b_true = np.arctan2(d_i[1], d_i[0])
                 r_m = r_true + np.random.randn() * sigma_r_lm
                 b_m = wrap_to_pi(b_true + np.random.randn() * sigma_b_lm)
-                z_iL = np.array([r_m * np.cos(b_m), r_m * np.sin(b_m)])
+                z_iL = rb_to_xy(r_m, b_m, sigma_b_lm)
                 h_iL = CiT @ (pL - pi_hat)
                 
                 H_iL = np.zeros((2, 2*M))
@@ -298,7 +352,7 @@ class CentralizedSwarmEKF:
             H = np.vstack(H_blocks)
             R = np.zeros((2*m, 2*m))
             for (ki, idx, h_pred, r_m, b_m, sr, sb) in meta:
-                R_sensor = R_sensor_from_range_bearing(r_m, b_m, sr, sb)
+                R_sensor = R_sensor_cons(r_m, b_m, h_pred, sr, sb)
                 R_th = R_theta_term(h_pred, sigma_phi)
                 R[2*idx:2*idx+2, 2*idx:2*idx+2] = R_sensor + R_th
             for ki in range(M):
@@ -485,7 +539,7 @@ if __name__ == "__main__":
                 r_m = r_true + np.random.randn()*sigma_r_lm
                 b_m = wrap_to_pi(b_true + np.random.randn()*sigma_b_lm)
 
-                z_iL = np.array([r_m*np.cos(b_m), r_m*np.sin(b_m)])
+                z_iL = rb_to_xy(r_m, b_m, sigma_b_lm)
 
                 # predicted: C^T(pL - p_i_hat) (same structure as Eq. (7)) [1]
                 h_iL = CiT @ (pL - pi_hat)
@@ -512,7 +566,7 @@ if __name__ == "__main__":
 
             # diagonal blocks: R_sensor + R_theta [1]
             for (i, idx, h_pred, r_m, b_m, sr, sb) in meta:
-                R_sensor = R_sensor_from_range_bearing(r_m, b_m, sr, sb)  # Eq.(11) [1]
+                R_sensor = R_sensor_cons(r_m, b_m, h_pred, sr, sb)  # Eq.(11) [1]
                 R_th = R_theta_term(h_pred, sigma_phi)                   # Eq.(10) [1]
                 R[2*idx:2*idx+2, 2*idx:2*idx+2] = R_sensor + R_th
 

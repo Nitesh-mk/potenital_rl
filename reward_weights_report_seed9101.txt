@@ -1,0 +1,67 @@
+REWARD RE-WEIGHTING — seed 9101, SPREAD goals, pure re-weighting (no training / no re-simulation)
+Primary: conic_nolm (layout=conic_nolm, condition=nolm, 0 landmarks). Secondary: conic (35 landmarks).
+Source: leave_components_seed9101_spread.csv (264 rows = 2 conditions x 11 fracs x 12 robots; frac 0,0.1,...,1.0)
+
+COLUMN VERIFICATION (max abs errors, computed on box)
+- cov_cost_base = cov_trace_sum_raw/2520 : max err 5.7e-14. Hence cov_cost_base at cov_scale=2; cov_unit = cov_cost_base/2 = cov_trace_sum_raw/5040 (= trace_sum at cov_scale=1 denominator 5040) : max err 2.8e-14.
+- time_cost_base/0.4 = steps_alive : max err 5.7e-14. So time_unit = steps_alive.
+- mean_trace := cov_trace_sum_raw/steps_alive equals stored cov_trace_mean_pre_arrival / pre_arrival_cov_mean_trace : max err 2.3e-13. NOTE: steps_alive is used as stored (arrival step if arrived, censored 600 if not; decomposition in JSON says cov summed up to & incl arrival, censored 600 if not arrived).
+- switch_cost = switch_cost_base (stored, 0.2*switch_count; values 0,0.2,0.4,0.8 in spread file). Added unscaled in every J.
+- total as recorded has NO missed-goal penalty (goal_bonus=0, costs censored at 600). Therefore PRIMARY scoring is (b) arrived-restricted argmin: per robot, minimise J only over f where arrived==True. Raw (a) argmin over all f is also stored (f_raw / n_raw_differs in grid CSV). In this data raw==restricted for every robot in all 75 primary candidates (n_raw_differs=0) — non-arrived episodes are censored at 600 steps so their J is already very large — but restricted remains the principled primary.
+- goals_team (team goals at that condition+f, same for all robots at that f): noLM f=0..0.8: 12, f=0.9: 9, f=1.0: 1. conic f=0..0.7: 12 (check grid source for 0.8=7, 0.9=11, 1.0=1).
+
+OBJECTIVES SCORED (75 per condition, 150 total in reward_weights_grid.csv)
+Linear (30): J = w_cov*cov_unit + w_time*steps_alive + switch_cost, w_cov in {0.25,0.5,1,2,4,8} (w_cov IS cov_reward_scale), w_time in {0.1,0.2,0.4,0.8,1.6}.
+Non-linear (45): mean_trace = cov_trace_sum_raw/steps_alive.
+  trace0 = median mean_trace at f=0 across robots: noLM trace0 = 1428.435 (median steps at f=0 = 346.5); conic trace0 = 219.271 (median steps 308.0). Computed per condition.
+  Calibration (w_time=0.4 reference): calibrate w_cov so cov term at f=0 (mean_trace=trace0) equals time term 0.4*median_steps_f0: noLM time magnitude = 138.6; conic = 123.2.
+    sqrt:  J = w_time*steps + w_cov*sqrt(mean_trace);            noLM cal w_cov = 138.6/sqrt(1428.435)=3.667186; conic = 8.319935
+    log:   J = w_time*steps + w_cov*log(1+mean_trace/trace0);    noLM cal w_cov = 138.6/log(2)=199.957533;     conic = 177.740029
+    quad:  J = w_time*steps + w_cov*(mean_trace/trace0)^2;       noLM cal w_cov = 138.6;                        conic = 123.2
+  Each transform swept w_cov in {0.25,0.5,1,2,4} x calibrated, w_time in {0.4} plus sensitivity {0.2,0.8}.
+
+SCORING METRICS (primary, arrived-restricted; exact definitions)
+- n_interior = # robots with f* in [0.1,0.9].
+- spread = range(f*)*100 and population std(f*)*100, in percentage points.
+- clarity_i (ONE metric) = ( min J over restricted neighbours at f* +/- 0.1 present in arrived set  -  J(f*) ) / |J(f*)|; one-sided at edges of arrived set. Reported mean & median over 12 robots. Also endpoint_margin_i = (J(f=0)-J(f*))/|J(f*)| if f=0 arrived (it is, all robots), reported mean/median as secondary.
+- goals: goals_team at each robot's own f*; summarised min/median (note: f* differs per robot, so this is a per-robot hypothetical team score at that f, not a jointly realisable team outcome).
+Ranking: n_interior desc, then spread_range_pp desc, then clarity_neighbour_mean desc (lexicographic, as instructed).
+
+GRID SUMMARY — TOP 5 (primary noLM; all are scale-equivalent linear duplicates up to the tiny unscaled switch term)
+1. linear w_cov=1.00 w_time=1.6 : n_int=11 range=80pp std=23.96 clarityMean=0.0741 clarityMed=0.1035 endpointMean=0.2323 goalsMin=1 goalsMed=12
+2. linear w_cov=0.50 w_time=0.8 : n_int=11 range=80 std=23.96 clarity=0.0741/0.1034 endpoint=0.2314 goals 1/12
+3. linear w_cov=0.25 w_time=0.4 : n_int=11 range=80 std=23.96 clarity=0.0741/0.1033 endpoint=0.2296 goals 1/12   <-- CHOSEN (canonical w_time=0.4 baseline member of this equivalence class)
+4. linear w_cov=2.00 w_time=1.6 : n_int=11 range=80 std=22.85 clarity=0.0727/0.0933 endpoint=0.3486 goals 1/12 (different f* for robots 1,2,7)
+5. linear w_cov=1.00 w_time=0.8 : n_int=11 range=80 std=22.85 clarity=0.0727/0.0932 endpoint=0.3477 goals 1/12
+Best non-linear at w_time=0.4 (for comparison): quad w_cov=34.65 (0.25x cal) n_int=11 range=80 clarity=0.0712; log w_cov=49.99 clarity=0.0689; sqrt w_cov=0.917 clarity=0.0656 — none beats linear on the ranking.
+Note: overall max clarity in grid (linear w_cov=8,w_time=0.1 clarity=0.2018) comes with spread collapse (range=30pp, f* mostly 0.8-0.9), so it ranks low on spread — clarity alone would cherry-pick a boundary cluster.
+
+TYPICAL FAILURES (lowest-ranked, primary)
+- High cov weight (any transform): f* collapse to 0.7-1.0 cluster, range=30pp, n_int still 11 (only robot 6 at 1.0 is boundary). Examples: sqrt w_cov=14.669 w_time=0.4; log w_cov=399.9-799.8; quad w_cov=554.4; linear w_cov=8 w_time=0.1-0.2. Diagnosis: cov benefit keeps increasing with staying in swarm, time is too flat/weak to pull minima apart.
+- Robot 6 is boundary at f*=1.0 in EVERY primary candidate: it is the only robot that arrives at f=1.0 in noLM, arrives fast there (302 steps, its arrived range 294-337), and its J is lowest there — while goals_team at f=1.0 is 1/12. Per-robot arrived-restricted scoring cannot see that team collapse. This caps n_interior at 11/12 for all 75 candidates.
+- No candidate reaches 12/12 interior. Distinctness is real but coarse: chosen f* values are {20,40,60,70,90,100}% only.
+
+CHOSEN OBJECTIVE (1, honestly; a 2nd is listed only as near-tie)
+CHOSEN: Linear, J_i(f) = 0.25 * cov_unit_i(f) + 0.4 * steps_alive_i(f) + switch_cost_i(f), cov_unit=cov_cost_base/2=cov_trace_sum_raw/5040. Total reward = -J (higher is better).
+  Why: top lexicographic class (11 interior, 80pp range), highest clarity within that class at the conventional w_time=0.4 scale, simplest/auditable, and non-linear transforms did not improve n_interior/spread/clarity at comparable calibration. Near-tie alternative (same class up to switch): w_cov=0.5,w_time=0.8 or w_cov=1,w_time=1.6 — identical f* list; do NOT treat weight magnitude as meaningful, only ratio w_cov/w_time=0.625 plus unscaled switch matters.
+  Per-robot f* (noLM, arrived-restricted): robot0 60%, 1 20%, 2 70%, 3 40%, 4 70%, 5 20%, 6 100%, 7 70%, 8 90%, 9 40%, 10 60%, 11 70%.
+  goals_team at f*: robots 0-5,7,9-11: 12; robot8 (90%): 9; robot6 (100%): 1. Min=1, median=12.
+  Metrics: n_interior=11/12, range=80pp, std=23.96pp, clarity neighbour mean=0.0741 median=0.1033, endpoint margin mean=0.2296 median=0.2399.
+  Secondary conic with SAME weights: f* = 0:10%,1:0%,2:10%,3:10%,4:0%,5:20%,6:0%,7:70%,8:0%,9:0%,10:0%,11:0% (n_interior=5, range=70pp, clarity mean=0.0303) — conic collapses to f=0 for most robots; the chosen noLM objective does NOT transfer as distinct interior minima under landmarks.
+
+DID THE DIMINISHING-RETURNS CLAIM HOLD? (feedback_bot claim: linear cov + flat time => boundary/flat minima; sqrt/log => interior minima)
+Largely NO on this data, with a nuance:
+- Time is indeed fairly flat among arrived robots: noLM per-f median steps_alive (arrived only) varies only ~328-349 across f=0..0.9, while median mean_trace falls 1428 -> 299 (f=0.8). So a strong cov weight does push to high f (failure cluster above).
+- BUT linear objectives already give interior minima for 11/12 robots at moderate ratio (w_cov/w_time ~0.625), because per-robot mean_trace vs f is NOT monotonic (only 1/12 robots monotonic non-increasing in noLM; median trace even rises at f=0.9) and cov_trace_sum_raw = mean_trace*steps_alive conflates duration. The interior minima are driven by noisy per-episode trace bumps (e.g. isolated reward spikes at single f values in the panels), not by a clean diminishing-returns tradeoff.
+- sqrt/log/quad did NOT increase n_interior (max still 11), did NOT increase spread beyond 80pp, and at w_time=0.4 had slightly LOWER neighbour clarity than linear (0.066-0.071 vs 0.074). Quadratic (amplifying, not diminishing) tied linear's f* at low calibration. So transforming the mean trace is not what creates interior minima here.
+- Caveat on transforms: sqrt/log/quad were applied to mean_trace (raw_sum/steps_alive) as instructed to avoid duration conflation; applying them to the raw sum would conflate duration and was not used for J (raw sum only via mean).
+
+DIAGNOSIS / HONEST BOTTOM LINE
+No objective gives 12 clear distinct interior minima. Best achievable is 11/12 interior with an 80pp spread, but (i) robot 6's f*=100% is team-catastrophic (goals 1/12), (ii) several per-robot curves are flat/spiky so f* at 10% grid resolution is fragile (mean neighbour clarity only ~7% relative), and (iii) weight magnitude is unidentifiable — only ratio matters. If a team-level goals constraint (e.g. only allow f with goals_team>=12, i.e. f<=0.8 in noLM) were added — NOT part of the scored objectives — robot 6 and robot 8's picks would move; that constraint should be considered before using f* operationally.
+
+CAVEATS
+Single seed (9101), single spread layout, 10% f grid: clarity margins are noisy and f* can jump one grid step with a new seed. No missed-goal penalty in recorded totals. Per-robot f* cannot be realised jointly (each f is a team-wide episode condition). Results are re-weighting of recorded components only; no training or re-simulation was run.
+
+FILES
+Box: /workspace/fig_reward_weights_nolm_seed9101.png , /workspace/fig_reward_weights_conic_seed9101.png , /workspace/reward_weights_table_nolm_seed9101.csv , /workspace/reward_weights_grid.csv , /workspace/reward_weights_report_seed9101.txt
+Windows project: E:\OneDrive - Texas A&M University\Local Disk\TAMU\GPS Denied\potential_game_RL\ (same filenames, copied via C:\Users\nites\agent-tools)
