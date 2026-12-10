@@ -1,0 +1,218 @@
+{
+"2005": {
+"k": 4,
+"routes": 12,
+"per": 1,
+"n_shared": 16,
+"lm": "uniform",
+"cat0": "hubs_single",
+"n_lm": 2
+},
+"2006": {
+"k": 4,
+"routes": 12,
+"per": 1,
+"n_shared": 16,
+"lm": "uniform",
+"cat0": "hubs_single",
+"n_lm": 4
+},
+"2010": {
+"k": 6,
+"routes": 20,
+"per": 1,
+"n_shared": 0,
+"lm": "ends",
+"cat0": "hubs_single",
+"n_lm": 37
+},
+"2011": {
+"k": 6,
+"routes": 20,
+"per": 1,
+"n_shared": 0,
+"lm": "ends",
+"cat0": "hubs_single",
+"n_lm": 39
+},
+"2012": {
+"k": 6,
+"routes": 20,
+"per": 1,
+"n_shared": 0,
+"lm": "uniform",
+"cat0": "hubs_single",
+"n_lm": 4
+},
+"2013": {
+"k": 5,
+"routes": 20,
+"per": 1,
+"n_shared": 0,
+"lm": "ends",
+"cat0": "hubs_single",
+"n_lm": 32
+},
+"2014": {
+"k": 5,
+"routes": 20,
+"per": 1,
+"n_shared": 0,
+"lm": "ends",
+"cat0": "hubs_single",
+"n_lm": 33
+},
+"2018": {
+"k": 4,
+"routes": 12,
+"per": 1,
+"n_shared": 16,
+"lm": "uniform",
+"cat0": "hubs_single",
+"n_lm": 4
+},
+"2019": {
+"k": 4,
+"routes": 12,
+"per": 1,
+"n_shared": 16,
+"lm": "uniform",
+"cat0": "hubs_single",
+"n_lm": 8
+},
+"2021": {
+"k": 6,
+"routes": 20,
+"per": 1,
+"n_shared": 0,
+"lm": "uniform",
+"cat0": "hubs_single",
+"n_lm": 7
+},
+"2025": {
+"k": 5,
+"routes": 20,
+"per": 1,
+"n_shared": 0,
+"lm": "uniform",
+"cat0": "hubs_single",
+"n_lm": 2
+},
+"2029": {
+"k": 4,
+"routes": 12,
+"per": 1,
+"n_shared": 16,
+"lm": "ends",
+"cat0": "hubs_single",
+"n_lm": 25
+},
+"2031": {
+"k": 5,
+"routes": 20,
+"per": 1,
+"n_shared": 0,
+"lm": "ends",
+"cat0": "hubs_single",
+"n_lm": 31
+},
+"2034": {
+"k": 5,
+"routes": 20,
+"per": 1,
+"n_shared": 0,
+"lm": "uniform",
+"cat0": "hubs_single",
+"n_lm": 7
+},
+"2035": {
+"k": 4,
+"routes": 12,
+"per": 1,
+"n_shared": 16,
+"lm": "uniform",
+"cat0": "hubs_single",
+"n_lm": 5
+},
+"2037": {
+"k": 6,
+"routes": 20,
+"per": 1,
+"n_shared": 0,
+"lm": "uniform",
+"cat0": "hubs_single",
+"n_lm": 3
+},
+"2004": {
+"k": 6,
+"routes": 10,
+"per": 2,
+"n_shared": 20,
+"lm": "ends",
+"cat0": "hubs_pair",
+"n_lm": 32
+},
+"2028": {
+"k": 5,
+"routes": 10,
+"per": 2,
+"n_shared": 20,
+"lm": "ends",
+"cat0": "hubs_pair",
+"n_lm": 35
+},
+"2051": {
+"k": 5,
+"routes": 10,
+"per": 2,
+"n_shared": 20,
+"lm": "uniform",
+"cat0": "hubs_pair",
+"n_lm": 7
+},
+"2060": {
+"k": 4,
+"routes": 10,
+"per": 2,
+"n_shared": 20,
+"lm": "uniform",
+"cat0": "hubs_pair",
+"n_lm": 8
+},
+"2082": {
+"k": 4,
+"routes": 10,
+"per": 2,
+"n_shared": 20,
+"lm": "uniform",
+"cat0": "hubs_pair",
+"n_lm": 2
+},
+"2083": {
+"k": 5,
+"routes": 10,
+"per": 2,
+"n_shared": 20,
+"lm": "uniform",
+"cat0": "hubs_pair",
+"n_lm": 6
+},
+"2095": {
+"k": 4,
+"routes": 10,
+"per": 2,
+"n_shared": 20,
+"lm": "ends",
+"cat0": "hubs_pair",
+"n_lm": 24
+},
+"2098": {
+"k": 4,
+"routes": 10,
+"per": 2,
+"n_shared": 20,
+"lm": "ends",
+"cat0": "hubs_pair",
+"n_lm": 29
+}
+}

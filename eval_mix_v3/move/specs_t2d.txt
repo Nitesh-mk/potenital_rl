@@ -1,0 +1,1 @@
+mv:mixA:align,mv:mixA:align+rank:0:keep3_30,mv:mixA:align+rank:2:keep3_30,mv:mixA:align+rank:4:keep3_30,mv:mixA:align+rank:6:keep3_30,mv:mixA:align+rank:8:keep3_30,mv:mixA:align+rank:10:keep3_30,mv:mixA:align+rank:12:keep3_30,mv:mixA:align+rank:14:keep3_30,mv:mixA:align+rank:16:keep3_30,mv:mixA:align+rank:18:keep3_30

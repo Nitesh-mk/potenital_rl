@@ -1,0 +1,20 @@
+== t2a: change of the deviating robot's own cost (dev minus baseline; positive = worse for that robot)
+maps         everybody          one robot       episodes identical  acted            own cost, all          own cost, acted   arrival, acted    others, per robot
+fork         gate:mixA:30       nogate:mixA           60        53      7              +0.1 ±  0.1              +0.8 ±  0.4      +1.9 ±  0.8          +0.2 ±  0.3
+
+== t2b: change of the deviating robot's own cost (dev minus baseline; positive = worse for that robot)
+maps         everybody          one robot       episodes identical  acted            own cost, all          own cost, acted   arrival, acted    others, per robot
+fork         mv:mixA:keep3_30   hop:0                 60         1     60              -0.3 ±  0.8              -0.3 ±  0.8      -0.3 ±  0.9          +0.4 ±  0.4
+fork         mv:mixA:keep3_30   hop:20                60         1     60            +205.8 ± 27.6            +205.8 ± 27.6     +30.0 ±  6.2          +1.2 ±  0.4
+fork         mv:mixA:keep3_30   hop:60                60         1     60            +255.5 ± 27.1            +255.5 ± 27.1     +50.0 ±  6.0          +1.1 ±  0.5
+
+== t2c: change of the deviating robot's own cost (dev minus baseline; positive = worse for that robot)
+maps         everybody          one robot       episodes identical  acted            own cost, all          own cost, acted   arrival, acted    others, per robot
+ew           mv:mixA:keep3_30   rank:align            80        55     25              +0.7 ±  1.0              +2.2 ±  3.2      -6.2 ±  2.8          +0.9 ±  1.3
+hubs_shared  mv:mixA:keep3_30   rank:align            70        20     50              +2.7 ±  3.4              +3.8 ±  4.7      -1.7 ±  2.1          -4.6 ±  1.3
+
+== t2d: change of the deviating robot's own cost (dev minus baseline; positive = worse for that robot)
+maps         everybody          one robot       episodes identical  acted            own cost, all          own cost, acted   arrival, acted    others, per robot
+ew           mv:mixA:align      rank:keep3_30         80        58     22              -0.1 ±  1.2              -0.4 ±  4.4      +1.9 ±  3.0          -0.4 ±  1.1
+hubs_shared  mv:mixA:align      rank:keep3_30         70        25     45              +3.8 ±  5.3              +6.0 ±  8.3      +9.7 ±  3.4          +0.5 ±  1.5
+

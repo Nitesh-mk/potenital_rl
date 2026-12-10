@@ -1,0 +1,53 @@
+{
+ "fork|mv:mixA:keep3_30|hop:0": {
+  "n": 60,
+  "identical": 1,
+  "acted": 60,
+  "d_own_all": -0.31,
+  "d_own_all_se": 0.84,
+  "d_own_acted": -0.31,
+  "d_own_acted_se": 0.84,
+  "d_oth_acted": 0.42,
+  "worse_share_acted": 0.48,
+  "maps": [
+   2027,
+   2141,
+   2180
+  ],
+  "base_own": 156.9
+ },
+ "fork|mv:mixA:keep3_30|hop:20": {
+  "n": 60,
+  "identical": 1,
+  "acted": 60,
+  "d_own_all": 205.82,
+  "d_own_all_se": 27.63,
+  "d_own_acted": 205.82,
+  "d_own_acted_se": 27.63,
+  "d_oth_acted": 1.19,
+  "worse_share_acted": 0.82,
+  "maps": [
+   2027,
+   2141,
+   2180
+  ],
+  "base_own": 156.9
+ },
+ "fork|mv:mixA:keep3_30|hop:60": {
+  "n": 60,
+  "identical": 1,
+  "acted": 60,
+  "d_own_all": 255.55,
+  "d_own_all_se": 27.08,
+  "d_own_acted": 255.55,
+  "d_own_acted_se": 27.08,
+  "d_oth_acted": 1.08,
+  "worse_share_acted": 0.88,
+  "maps": [
+   2027,
+   2141,
+   2180
+  ],
+  "base_own": 156.9
+ }
+}

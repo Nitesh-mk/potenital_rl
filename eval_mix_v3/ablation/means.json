@@ -1,0 +1,38 @@
+{
+ "A": {
+  "log_unc": 0.62337,
+  "goal_dist_km": 0.66091,
+  "goal_align": 0.84574,
+  "nbr_align": -0.00219,
+  "goal_vs_nbr": 0.57359,
+  "in_swarm": 0.84897,
+  "swarm_mean_align": 0.61181,
+  "frames_norm": 0.0,
+  "n_nbrs": 0.36198,
+  "progress": 0.44104,
+  "arrived": 0.0,
+  "swarm_size": 0.42234,
+  "swarm_head_vs_goal": 0.84936,
+  "route_first_lm": 1.3472,
+  "route_max_gap": 1.76793,
+  "route_n_lm": 0.10007
+ },
+ "B": {
+  "log_unc": 0.61976,
+  "goal_dist_km": 0.65931,
+  "goal_align": 0.83232,
+  "nbr_align": -0.00143,
+  "goal_vs_nbr": 0.54542,
+  "in_swarm": 0.85093,
+  "swarm_mean_align": 0.58857,
+  "frames_norm": 0.0,
+  "n_nbrs": 0.37654,
+  "progress": 0.44135,
+  "arrived": 0.0,
+  "swarm_size": 0.43853,
+  "swarm_head_vs_goal": 0.82841,
+  "route_first_lm": 1.35523,
+  "route_max_gap": 1.76615,
+  "route_n_lm": 0.09839
+ }
+}

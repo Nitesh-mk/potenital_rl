@@ -21,6 +21,7 @@ from centralized_ekf_gpt import (
     CentralizedSwarmEKF
 )
 import centralized_ekf_gpt as _ekf_mod
+import pose_ekf as _pose
 from swarm_membership import manage_swarms
 
 # -----------------------------
@@ -420,6 +421,16 @@ class DynamicSwarmRL:
         # Solo DR state (used when not in a swarm)
         self.x_hat = np.array([s.copy() + rng.normal(0, 1.5, size=2) for s in self.starts])  # (N, 2)
         self.P_hat = [np.diag([3.0, 3.0]) for _ in range(N)]  # list of (2,2)
+
+        # Pose EKF (x, y, theta) -- see pose_ekf.py. Heading is part of the
+        # state; the magnetometer is a measurement. Initial heading: one
+        # magnetometer reading.
+        self.pose_ekf = bool(_pose.POSE_EKF)
+        _hrng = np.random.default_rng(int(seed) + 7919)
+        self.th_hat = wrap_to_pi(self.phi_true + _hrng.normal(0.0, self.sigma_phi, N))
+        self.P_full = [np.diag([3.0, 3.0, self.sigma_phi ** 2]) for _ in range(N)]
+        if self.pose_ekf:
+            self.phi_hat = self.th_hat.copy()
         
         self.lm_count = 0
         self.rr_count = 0
@@ -433,6 +444,36 @@ class DynamicSwarmRL:
             'pos_err': [[] for _ in range(N)],   # actual drift: ||x_true - x_hat||
         }
     
+    # ---- solo/swarm state hand-over (position EKF or pose EKF) ----------
+    def _robot_state(self, i):
+        """Solo filter state of robot i in the form the swarm filter takes."""
+        if self.pose_ekf:
+            return (np.r_[self.x_hat[i], self.th_hat[i]], self.P_full[i].copy())
+        return (self.x_hat[i].copy(), self.P_hat[i].copy())
+
+    def _set_robot_state(self, i, st):
+        """Write a (state, covariance) pair back into robot i's solo filter."""
+        x, C = st
+        if self.pose_ekf:
+            self.x_hat[i] = np.asarray(x[:2], dtype=float)
+            self.th_hat[i] = wrap_to_pi(float(x[2]))
+            self.P_full[i] = np.asarray(C, dtype=float).copy()
+            self.P_hat[i] = self.P_full[i][:2, :2].copy()
+        else:
+            self.x_hat[i] = x
+            self.P_hat[i] = C
+
+    def _ekf_extract(self, ekf, m):
+        if self.pose_ekf:
+            return (ekf.get_pose(m), ekf.get_pose_cov(m))
+        return (ekf.get_pos(m).copy(), ekf.get_cov(m).copy())
+
+    def _new_ekf(self, ids, states):
+        if self.pose_ekf:
+            return _pose.CentralizedPoseEKF(ids, [st[0] for st in states], [st[1] for st in states])
+        return CentralizedSwarmEKF(member_ids=ids, positions=[st[0] for st in states],
+                                   covariances=[st[1] for st in states])
+
     def get_pos(self, true=True):
         if true:
             return self.x_true.copy()
@@ -449,6 +490,8 @@ class DynamicSwarmRL:
     def get_heading(self, true=True):
         if true:
             return self.phi_true.copy()
+        if getattr(self, "pose_ekf", False):
+            return self.phi_hat.copy()  # pose EKF heading estimate
         return self.phi_meas.copy()  # heading is measured, not filtered
 
     def get_heading_filtered(self):
@@ -460,6 +503,8 @@ class DynamicSwarmRL:
         self.P_phi = self.P_phi + (self.sigma_omega * dt_step) ** 2
 
     def _update_heading(self):
+        if self.pose_ekf:
+            return   # heading is estimated by the pose EKF (see _pose_ekf_step)
         K = self.P_phi / (self.P_phi + self.sigma_phi ** 2)
         self.phi_hat = wrap_to_pi(
             self.phi_hat + K * wrap_to_pi(self.phi_meas - self.phi_hat))
@@ -607,11 +652,7 @@ class DynamicSwarmRL:
         self.next_swarm_id += 1
         colors = ['red', 'blue', 'green', 'purple', 'orange', 'brown', 'pink', 'olive']
         # Build centralized EKF from both robots' solo states
-        ekf = CentralizedSwarmEKF(
-            member_ids=[i, j],
-            positions=[self.x_hat[i].copy(), self.x_hat[j].copy()],
-            covariances=[self.P_hat[i].copy(), self.P_hat[j].copy()]
-        )
+        ekf = self._new_ekf([i, j], [self._robot_state(i), self._robot_state(j)])
         self.swarms[sid] = {'members': [i, j], 'color': colors[sid % len(colors)],
                            'mean_goal': None, 'path': None, 'ekf': ekf}
         self.swarm_ids[i] = sid
@@ -630,7 +671,7 @@ class DynamicSwarmRL:
             self.leave_swarm(i)  # Leave current swarm first
         
         self.swarms[sid]['members'].append(i)
-        self.swarms[sid]['ekf'].add_robot(i, self.x_hat[i].copy(), self.P_hat[i].copy())
+        self.swarms[sid]['ekf'].add_robot(i, *self._robot_state(i))
         self.swarm_ids[i] = sid
         self.join_events += 1
         if self.verbose:
@@ -649,9 +690,7 @@ class DynamicSwarmRL:
             
         # Extract state from centralized EKF
         if 'ekf' in self.swarms[sid]:
-            pos, cov = self.swarms[sid]['ekf'].remove_robot(i)
-            self.x_hat[i] = pos
-            self.P_hat[i] = cov
+            self._set_robot_state(i, self.swarms[sid]['ekf'].remove_robot(i))
         
         self.swarms[sid]['members'].remove(i)
         self.swarm_ids[i] = None
@@ -677,9 +716,7 @@ class DynamicSwarmRL:
                 last = remaining[0]
                 # Extract last member's state from EKF
                 if 'ekf' in self.swarms[sid]:
-                    pos, cov = self.swarms[sid]['ekf'].remove_robot(last)
-                    self.x_hat[last] = pos
-                    self.P_hat[last] = cov
+                    self._set_robot_state(last, self.swarms[sid]['ekf'].remove_robot(last))
                 
                 self.swarm_ids[last] = None
                 p_last = self.x_hat[last]
@@ -819,25 +856,20 @@ class DynamicSwarmRL:
             ekf = self.swarms[sid]['ekf']
             extracted = {}
             for m in members:
-                extracted[m] = (ekf.get_pos(m).copy(), ekf.get_cov(m).copy())
+                extracted[m] = self._ekf_extract(ekf, m)
             
             del self.swarms[sid]
             
             for comp in components:
                 for m in comp:
-                    self.x_hat[m] = extracted[m][0]
-                    self.P_hat[m] = extracted[m][1]
+                    self._set_robot_state(m, extracted[m])
                     self.swarm_ids[m] = None
                 
                 if len(comp) >= 2:
                     new_sid = self.next_swarm_id
                     self.next_swarm_id += 1
                     colors = ['red', 'blue', 'green', 'purple', 'orange', 'brown', 'pink', 'olive']
-                    new_ekf = CentralizedSwarmEKF(
-                        member_ids=comp,
-                        positions=[extracted[m][0].copy() for m in comp],
-                        covariances=[extracted[m][1].copy() for m in comp]
-                    )
+                    new_ekf = self._new_ekf(list(comp), [extracted[m] for m in comp])
                     self.swarms[new_sid] = {
                         'members': list(comp),
                         'color': colors[new_sid % len(colors)],
@@ -935,9 +967,7 @@ class DynamicSwarmRL:
                     ekf_si = self.swarms[si]['ekf']
                     ekf_sj = self.swarms[sj]['ekf']
                     for m in list(self.swarms[sj]['members']):
-                        pos = ekf_sj.get_pos(m)
-                        cov = ekf_sj.get_cov(m)
-                        ekf_si.add_robot(m, pos, cov)
+                        ekf_si.add_robot(m, *self._ekf_extract(ekf_sj, m))
                         self.swarm_ids[m] = si
                         self.swarms[si]['members'].append(m)
                     del self.swarms[sj]
@@ -1049,6 +1079,7 @@ class DynamicSwarmRL:
         self._phys_prof["control_grad"] += _time.perf_counter() - _t0
         
         _x_prev = self.x_true.copy()   # for odometry-consistent DR
+        _phi_prev = self.phi_true.copy()   # for the gyro reading (pose EKF)
         # --- True motion ---
         _t0 = _time.perf_counter()
         if self.controller_mode in PG_MODES:
@@ -1101,6 +1132,13 @@ class DynamicSwarmRL:
         self.v_cmd_applied = np.where(np.asarray(self.goal_reached), 0.0, v_applied)
         self._phys_prof["motion"] += _time.perf_counter() - _t0
         
+        # --- Pose EKF (x, y, theta): odometry + gyro, magnetometer, range-bearing ---
+        if self.pose_ekf:
+            _t0 = _time.perf_counter()
+            self._pose_ekf_step(_phi_prev)
+            self._phys_prof["ekf_swarm"] += _time.perf_counter() - _t0
+            return
+
         # --- DR propagation and EKF updates ---
         # Odometry for dead reckoning. Legacy: full commanded speed along the
         # end-of-step magnetometer heading. With CONSISTENT_EKF the robot is
@@ -1125,6 +1163,9 @@ class DynamicSwarmRL:
         phi_meas_dict = {i: self.phi_meas[i] for i in range(self.N)}
         p_true_dict = {i: self.x_true[i].copy() for i in range(self.N)}
         
+        xc = bool(getattr(_ekf_mod, 'XCOV_EKF', False))
+        if xc:
+            self._xcov_sync_in()
         # Solo robots: DR propagation + landmark update
         _t0 = _time.perf_counter()
         for i in range(self.N):
@@ -1139,6 +1180,8 @@ class DynamicSwarmRL:
                 else:
                     Q_i = Qi_paper(self.dt, pm, self.sigma_v_meas, self.sigma_phi, vm)
                 self.P_hat[i] = self.P_hat[i] + Q_i
+                if xc:
+                    self._xcov_C[2*i:2*i+2, 2*i:2*i+2] += Q_i
                 # Landmark-only correction
                 self.solo_landmark_update(i, self.x_true[i], self.phi_meas[i])
         self._phys_prof["ekf_solo"] += _time.perf_counter() - _t0
@@ -1161,6 +1204,8 @@ class DynamicSwarmRL:
                 sequential=self.ekf_sequential,
             )
             self.rr_count += n_meas
+            if xc:
+                self._xcov_after_swarm(ekf)
         self._phys_prof["ekf_swarm"] += _time.perf_counter() - _t0    
     # ──────────────────────────────────────────────────────────────────
     # RL steering methods (no hardcoded swarm logic)
@@ -1546,9 +1591,7 @@ class DynamicSwarmRL:
                     ekf_si = self.swarms[si]['ekf']
                     ekf_sj = self.swarms[sj]['ekf']
                     for m in list(self.swarms[sj]['members']):
-                        pos_m = ekf_sj.get_pos(m)
-                        cov_m = ekf_sj.get_cov(m)
-                        ekf_si.add_robot(m, pos_m, cov_m)
+                        ekf_si.add_robot(m, *self._ekf_extract(ekf_sj, m))
                         self.swarm_ids[m] = si
                         self.swarms[si]['members'].append(m)
                     del self.swarms[sj]
@@ -1604,6 +1647,94 @@ class DynamicSwarmRL:
         
         return grad
     
+    def _pose_ekf_step(self, phi_prev):
+        """One pose-EKF cycle for every solo robot and every swarm.
+
+        Inputs: odometry speed v_m (path length / dt + noise), gyro rate
+        (true heading change / dt + noise), magnetometer phi_meas, and range-
+        bearing readings to landmarks (<= landmark_sense) and swarm-mates
+        (<= sense_radius)."""
+        N = self.N
+        w_true = wrap_to_pi(self.phi_true - phi_prev) / self.dt
+        self.w_gyro = w_true + np.random.randn(N) * self.sigma_omega
+        v_o = {i: float(self.v_meas[i]) for i in range(N)}
+        w_g = {i: float(self.w_gyro[i]) for i in range(N)}
+        p_true = {i: self.x_true[i].copy() for i in range(N)}
+        th_true = {i: float(self.phi_true[i]) for i in range(N)}
+        phi_m = {i: float(self.phi_meas[i]) for i in range(N)}
+        args = (self.landmarks, self.sense_radius, self.landmark_sense,
+                self.sigma_r_rr, self.sigma_b_rr, self.sigma_r_lm, self.sigma_b_lm, self.sigma_phi)
+        for i in range(N):
+            if self.swarm_ids[i] is not None:
+                continue
+            x, C = self._robot_state(i)
+            _pose.propagate_block(x, C, 0, v_o[i], w_g[i], self.dt, self.sigma_v_meas, self.sigma_omega)
+            x, n = _pose.update_block(x, C, [i], p_true, th_true, phi_m, *args)
+            self.lm_count += n
+            self._set_robot_state(i, (x, C))
+        for sid, sw in self.swarms.items():
+            ekf = sw['ekf']
+            ekf.propagate(v_o, w_g, self.dt, self.sigma_v_meas, self.sigma_omega)
+            self.rr_count += ekf.update(p_true, th_true, phi_m, *args, sequential=self.ekf_sequential)
+        # controller heading = filter heading
+        for i in range(N):
+            sid = self.swarm_ids[i]
+            if sid is not None and sid in self.swarms:
+                ekf = self.swarms[sid]['ekf']
+                self.phi_hat[i] = ekf.get_pose(i)[2]
+                self.P_phi[i] = ekf.get_pose_cov(i)[2, 2]
+            else:
+                self.phi_hat[i] = self.th_hat[i]
+                self.P_phi[i] = self.P_full[i][2, 2]
+
+    # ---- cross-covariance tracking (centralized_ekf_gpt.XCOV_EKF) ---------
+    def _xcov_idx(self, ids):
+        return np.array([k for m in ids for k in (2 * m, 2 * m + 1)], dtype=int)
+
+    def _xcov_sync_in(self):
+        """Give every swarm filter the true joint covariance of its members.
+        Membership changes (join, leave, split, merge) happen before the filter
+        step and only move estimates around; the covariance of their errors,
+        including cross terms, lives in self._xcov_C."""
+        if self.pose_ekf:
+            raise RuntimeError('XCOV_EKF supports the position-only filter only')
+        C = getattr(self, '_xcov_C', None)
+        if C is None:
+            C = np.zeros((2 * self.N, 2 * self.N))
+            for i in range(self.N):
+                C[2*i:2*i+2, 2*i:2*i+2] = self.get_cov(i)
+            self._xcov_C = C
+        C[:] = 0.5 * (C + C.T)
+        for sid, sw in self.swarms.items():
+            ekf = sw['ekf']
+            idx = self._xcov_idx(ekf.member_ids)
+            ekf.P_cl = C[np.ix_(idx, idx)].copy()
+        for i in range(self.N):
+            if self.swarm_ids[i] is None:
+                self.P_hat[i] = C[2*i:2*i+2, 2*i:2*i+2].copy()
+
+    def _xcov_private_update(self, i, A):
+        """Robot i fused its own landmark readings: its error became (I-KH)e_i - Kv,
+        so its rows and columns of C are multiplied by A = I - KH."""
+        C = self._xcov_C
+        r = slice(2 * i, 2 * i + 2)
+        C[r, :] = A @ C[r, :]
+        C[:, r] = C[r, :].T
+        C[r, r] = self.P_hat[i]
+
+    def _xcov_after_swarm(self, ekf):
+        """After a swarm's propagate + update: its cross terms with every other robot
+        are multiplied by the update's I - KH; its own block is the filter's P."""
+        C = self._xcov_C
+        idx = self._xcov_idx(ekf.member_ids)
+        A = getattr(ekf, 'last_A', None)
+        if A is not None:
+            out = np.ones(2 * self.N, dtype=bool)
+            out[idx] = False
+            C[np.ix_(idx, out)] = A @ C[np.ix_(idx, out)]
+            C[np.ix_(out, idx)] = C[np.ix_(idx, out)].T
+        C[np.ix_(idx, idx)] = ekf.P_cl
+
     def solo_landmark_update(self, i, p_true_i, phi_meas_i):
         """Landmark-only EKF update for a solo robot (not in swarm)."""
         CiT = rot2(phi_meas_i).T
@@ -1659,6 +1790,8 @@ class DynamicSwarmRL:
             self.x_hat[i] = self.x_hat[i] + K @ y
             I2 = np.eye(2)
             self.P_hat[i] = (I2 - K @ H) @ P
+            if getattr(_ekf_mod, 'XCOV_EKF', False) and getattr(self, '_xcov_C', None) is not None:
+                self._xcov_private_update(i, I2 - K @ H)
 
 # For backwards compatibility
 DynamicSwarm = DynamicSwarmRL

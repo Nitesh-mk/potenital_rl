@@ -1,0 +1,45 @@
+{
+ "ew|mv:mixA:keep3_30|rank:align": {
+  "n": 80,
+  "identical": 55,
+  "acted": 25,
+  "d_own_all": 0.69,
+  "d_own_all_se": 0.99,
+  "d_own_acted": 2.2,
+  "d_own_acted_se": 3.2,
+  "d_oth_acted": 0.86,
+  "worse_share_acted": 0.52,
+  "maps": [
+   2009,
+   2024,
+   2033,
+   2046,
+   2067,
+   2071,
+   2073,
+   2078
+  ],
+  "base_own": 223.9
+ },
+ "hubs_shared|mv:mixA:keep3_30|rank:align": {
+  "n": 70,
+  "identical": 20,
+  "acted": 50,
+  "d_own_all": 2.71,
+  "d_own_all_se": 3.36,
+  "d_own_acted": 3.8,
+  "d_own_acted_se": 4.71,
+  "d_oth_acted": -4.61,
+  "worse_share_acted": 0.7,
+  "maps": [
+   2004,
+   2006,
+   2019,
+   2029,
+   2051,
+   2082,
+   2095
+  ],
+  "base_own": 197.2
+ }
+}

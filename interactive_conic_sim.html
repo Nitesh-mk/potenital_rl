@@ -151,11 +151,17 @@ background:transparent;color:var(--muted);font:600 .72rem Inter;cursor:pointer}
         <button class="btn" id="newMapBtn" onclick="newAnyMap()" disabled>&#x27F3; New map</button>
         <span id="mapSeedVal" style="font-size:.7rem;color:var(--muted)">seed 43</span>
       </div>
-      <label class="slider-label" style="cursor:pointer;margin-top:8px">
-        <span>Fixed (consistent) EKF</span>
-        <input type="checkbox" id="ekfChk" onchange="P.consistent_ekf=this.checked; doReset()">
-      </label>
       <div id="mapNote" style="font-size:.66rem;color:var(--muted);margin-top:4px"></div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Estimator</div>
+      <div class="seg">
+        <button id="estOrig" class="on" onclick="setEstimator('original')">Original</button>
+        <button id="estFixed" onclick="setEstimator('fixed')">Corrected</button>
+        <button id="estPose" onclick="setEstimator('pose')">Pose (x, y, &theta;)</button>
+      </div>
+      <div id="estNote" style="font-size:.66rem;color:var(--muted);margin-top:4px"></div>
     </div>
 
     <div class="panel">
@@ -340,7 +346,7 @@ const P = {
   policy: 'heuristic', controller: 'interactive_pg',
   model: './models_ipg_conic_v11/best_actor.pt',
   seed: 43, noise_seed: 7,
-  map: 'depot', consistent_ekf: false,
+  map: 'depot', consistent_ekf: false, pose_ekf: false,
   flows_n: 60, flows_spacing: 500, flows_scale: 1.0,
 };
 
@@ -378,14 +384,14 @@ function setMap(mode) {
   } else {
     if (P.map === 'depot') P.seed = 700;
     if ($('modelPath').value.includes('models_ipg_conic')) $('modelPath').value = ANY50_MODEL;
-    P.consistent_ekf = true;
+    if (!P.pose_ekf) P.consistent_ekf = true;
   }
   P.map = mode;
   $('mapDepot').classList.toggle('on', mode === 'depot');
   $('mapAny').classList.toggle('on', mode === 'any50');
   $('mapFlows').classList.toggle('on', mode === 'flows');
   $('flowsBox').style.display = mode === 'flows' ? 'block' : 'none';
-  $('ekfChk').checked = P.consistent_ekf;
+  syncEstimator();
   $('newMapBtn').disabled = mode === 'depot';
   threats = [];            // obstacles were placed for the other map
   trails = [];
@@ -424,6 +430,28 @@ const SWARM_COLS = ['#e41a1c','#377eb8','#4daf4a','#984ea3','#ff7f00','#a65628',
 
 const cv = $('cv');
 const ctx = cv.getContext('2d');
+
+const EST_NOTES = {
+  original: 'Original position EKF (x, y). Heading from the raw magnetometer; the setup v1\u2013v20 were trained with.',
+  fixed: 'Corrected position EKF (x, y): unbiased dead reckoning, consistent noise models. rrf_* and mix_* policies were trained with it.',
+  pose: 'Pose EKF (x, y, \u03b8): odometry + gyro prediction; magnetometer, landmark and robot\u2013robot range\u2013bearing updates.',
+};
+function currentEstimator() {
+  return P.pose_ekf ? 'pose' : (P.consistent_ekf ? 'fixed' : 'original');
+}
+function syncEstimator() {
+  const e = currentEstimator();
+  $('estOrig').classList.toggle('on', e === 'original');
+  $('estFixed').classList.toggle('on', e === 'fixed');
+  $('estPose').classList.toggle('on', e === 'pose');
+  $('estNote').textContent = EST_NOTES[e];
+}
+function setEstimator(e) {
+  P.pose_ekf = e === 'pose';
+  P.consistent_ekf = e === 'fixed';
+  syncEstimator();
+  doReset();
+}
 
 function setPolicy(p) {
   P.policy = p;
@@ -1107,6 +1135,7 @@ async function boot() {
     layout = await api('/api/layout');
     landmarks = (layout.landmarks || []).map(p => [...p]);
     resize();
+    syncEstimator();
     await doReset();
     requestAnimationFrame(tick);
   } catch (e) {

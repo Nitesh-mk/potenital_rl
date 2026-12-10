@@ -40,7 +40,7 @@ from torch.distributions import Categorical
 
 from swarm_image_obs_v2 import (
     ACTOR_CH_V2, CRITIC_CH_V2, VEC_ACTOR_V2, ACTOR_VEC_NAMES_V2)
-from swarm_pettingzoo_env import (SwarmParallelEnv, V3_DIM, V3_NAMES,
+from swarm_pettingzoo_env import (SwarmParallelEnv, V3_DIM, V3_NAMES, V3K9_NAMES,
                                   CRITIC_OWN_DIM, CRITIC_OTHER_DIM)
 import centralized_ekf_gpt as _ekf_mod
 from train_mappo_hybrid import HybridActor, HybridCritic, _img_t, _vec_t
@@ -504,7 +504,8 @@ def _pinned_layout_kw(kw: dict) -> dict:
     eval_seed -- same cone every eval, still a cone.
     """
     if kw.get("layout_mode") in ("conic", "random_encounter", "random_100",
-                                 "random_100_nolm", "flows", "mixed"):
+                                 "random_100_nolm", "flows", "mixed", "hubs", "depots") \
+            or str(kw.get("layout_mode")).startswith("scen:"):
         return {"resample_seed": False}
     return {"resample_seed": False, "layout_mode": "fixed", "cluster_jitter": 0.0}
 
@@ -882,18 +883,30 @@ def train(total_timesteps=800_000, n_envs=2, n_steps=96, batch_size=256,
           clip_range=0.2, resume_dir=None, bc_pretrain=0, n_robots=None,
           resume_which="best", start_step=0, best_init=None,
           stop_cov_at_arrival=False, eval_train_reward=False,
-          consistent_ekf=False, critic_kind="rolled",
+          consistent_ekf=False, critic_kind="rolled", pose_ekf=False,
           c_time=0.4, c_cov=1.0 / 630.0, c_switch=0.2,
           bootstrap_trunc=False, best_smooth=1, landmark_spacing_range=None,
-          critic_lr=None, target_kl=0.0, mask_irrelevant=False):
+          critic_lr=None, target_kl=0.0, mask_irrelevant=False, map_mix="v1",
+          xcov_ekf=False, no_coop_bias=False, no_hold=False, fix_swarm_labels=False):
     os.makedirs(model_dir, exist_ok=True)
     # Module-level switch read by the sim's DR / EKF code; must be set before
     # any env (incl. the reference-baseline and eval envs) is created.
     _ekf_mod.CONSISTENT_EKF = bool(consistent_ekf)
+    _ekf_mod.XCOV_EKF = bool(xcov_ekf)       # corrected swarm filter (cross-covariances kept)
+    import swarm_membership as _smb_mod
+    _smb_mod.NO_HOLD = bool(no_hold)         # no 30 s hold after a join / merge / leave
+    _smb_mod.FIX_LABELS = bool(fix_swarm_labels)   # solo labels no longer collide with swarm ids
+    import swarm_pettingzoo_env as _spe_mod
+    _spe_mod.MIX_NAME = str(map_mix)        # map families drawn by layout_mode "mixed"
+    import pose_ekf as _pose_mod
+    _pose_mod.POSE_EKF = bool(pose_ekf)
     from swarm_image_obs_v2 import actor_vec_idx, ALL_VEC_NAMES
     if mlp_only and actor_vec == "v3":
         vec_actor_dim = V3_DIM
         vec_actor_names = V3_NAMES
+    elif mlp_only and actor_vec == "v3k9":      # 9 of the 16 v3 inputs (2026-11-18)
+        vec_actor_dim = len(V3K9_NAMES)
+        vec_actor_names = V3K9_NAMES
     elif mlp_only:
         n_vec = len(ALL_VEC_NAMES)
         vec_idx = tuple(range(n_vec))
@@ -921,6 +934,10 @@ def train(total_timesteps=800_000, n_envs=2, n_steps=96, batch_size=256,
                        time_penalty=float(time_penalty),
                        mlp_only=bool(mlp_only),
                        consistent_ekf=bool(consistent_ekf),
+                       map_mix=str(map_mix), xcov_ekf=bool(xcov_ekf),
+                       no_coop_bias=bool(no_coop_bias), no_hold=bool(no_hold),
+                       fix_swarm_labels=bool(fix_swarm_labels),
+                       pose_ekf=bool(pose_ekf),
                        critic_kind=str(critic_kind),
                        reward_mode=str(reward_mode),
                        c_time=float(c_time), c_cov=float(c_cov),
@@ -1028,6 +1045,9 @@ def train(total_timesteps=800_000, n_envs=2, n_steps=96, batch_size=256,
 
     if mlp_only:
         actor = MLPActor(vec_dim=vec_actor_dim).to(device)
+        if no_coop_bias:                         # start at P(cooperate) = 0.5
+            with torch.no_grad():
+                actor.pi.bias.zero_()
         critic = (SetCritic().to(device) if critic_kind == "set"
                   else MLPCritic(vec_dim=VEC_CRITIC_V2).to(device))
     else:
@@ -1502,11 +1522,11 @@ def main():
                    help="Run every episode to max_steps instead of retiring "
                         "agents at their goal")
     p.add_argument("--reward-mode", type=str, default="shaped",
-                   choices=["shaped", "evalmatch", "phys"],
+                   choices=["shaped", "evalmatch", "phys", "phys_true"],
                    help="'evalmatch' is the eval score as per-step increments")
     p.add_argument("--layout-mode", type=str, default="fixed",
                    choices=["fixed", "jitter", "random", "conic", "random_encounter", "random_100",
-                            "random_100_nolm", "flows", "mixed"],
+                            "random_100_nolm", "flows", "mixed", "hubs", "depots"],
                    help="'jitter' resamples depot/goal corridors and the "
                         "landmark field every episode; 'random_encounter' gives each robot "
                         "its own random start/goal route (see swarm_pettingzoo_env); 'conic' resamples the "
@@ -1533,7 +1553,7 @@ def main():
                    help="v14: after a robot arrives its per-robot reward is 0 "
                         "and its trajectory terminates (eval unchanged)")
     p.add_argument("--actor-vec", type=str, default="v2",
-                   choices=["v2", "v2unc", "full", "v3"],
+                   choices=["v2", "v2unc", "full", "v3", "v3k9"],
                    help="Scalars the actor sees next to its image: 'v2' the "
                         "5 non-pixel ones, 'v2unc' adds own covariance, "
                         "'full' all 10 incl. the heuristic's alignments")
@@ -1566,11 +1586,28 @@ def main():
                         "select best model by mean per-robot cumulative "
                         "training reward (old evalmatch score logged as "
                         "eval/score_evalmatch)")
+    p.add_argument("--map-mix", type=str, default="v1", choices=["v1", "v2", "v3"],
+                   help="map families for --layout-mode mixed: v1 = mix_A/mix_B mixture, "
+                        "v2 = families selected by the 2026-11-13 map scan, "
+                        "v3 = designed hub and convoy maps (2026-11-18)")
+    p.add_argument("--xcov-ekf", action="store_true",
+                   help="corrected swarm filter: keep the exact cross-covariance between robots, "
+                        "so joins, splits and merges never stack correlated errors as independent")
+    p.add_argument("--fix-swarm-labels", action="store_true",
+                   help="membership manager: solo robots no longer share labels with swarm ids 0..N-1")
+    p.add_argument("--no-hold", action="store_true",
+                   help="no cooldown (30 s hold) after a join, merge or leave: the decision rule acts every step")
+    p.add_argument("--no-coop-bias", action="store_true",
+                   help="initialise the actor at P(cooperate) = 0.5 (no output bias)")
     p.add_argument("--consistent-ekf", action="store_true",
                    help="2026-10-19 filter fixes: unbiased dead reckoning, "
                         "odometry from actual displacement, debiased "
                         "range/bearing conversion, R at the prediction, Q "
                         "oriented by the prior heading and commanded speed")
+    p.add_argument("--pose-ekf", action="store_true",
+                   help="(x, y, theta) pose EKF: odometry + gyro propagation, "
+                        "magnetometer, landmark and robot-robot range-bearing "
+                        "updates (pose_ekf.py)")
     p.add_argument("--critic", type=str, default="rolled", choices=["rolled", "set"],
                    help="'rolled' = v16 144-D agent-rolled MLP critic; 'set' = "
                         "egocentric permutation-invariant attention critic")
@@ -1638,11 +1675,14 @@ def main():
           stop_cov_at_arrival=bool(a.stop_cov_at_arrival),
           eval_train_reward=bool(a.eval_train_reward),
           consistent_ekf=bool(a.consistent_ekf), critic_kind=a.critic,
+          pose_ekf=bool(a.pose_ekf),
           c_time=a.c_time, c_cov=a.c_cov, c_switch=a.c_switch,
           bootstrap_trunc=bool(a.bootstrap_trunc), best_smooth=a.best_smooth,
           landmark_spacing_range=a.landmark_spacing_range,
           critic_lr=a.critic_lr, target_kl=a.target_kl,
-          mask_irrelevant=bool(a.mask_irrelevant),
+          mask_irrelevant=bool(a.mask_irrelevant), map_mix=a.map_mix,
+          xcov_ekf=bool(a.xcov_ekf), no_coop_bias=bool(a.no_coop_bias), no_hold=bool(a.no_hold),
+          fix_swarm_labels=bool(a.fix_swarm_labels),
           pg_gains=({"w_info": a.w_info} if a.w_info is not None else None))
 
 

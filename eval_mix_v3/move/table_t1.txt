@@ -1,0 +1,31 @@
+cost = cost_tr;  n maps per rule: mv:mixA:bigger 98, mv:mixA:align 98, mv:mixA:keep4_30 98, mv:mixA:keep3_30 98, mvnet:models_move_start:best 98, gate 30 (old rule) 98, two actions 98
+map type                            mv:mixA:bigger           mv:mixA:align        mv:mixA:keep4_30        mv:mixA:keep3_30  mvnet:models_move_star      gate 30 (old rule)             two actions
+Hub maps, own route each      -19.6% ± 5.8 (n10)     -19.3% ± 3.3 (n10)     -19.6% ± 5.4 (n10)     -19.6% ± 5.4 (n10)     -20.7% ± 4.3 (n10)      -8.1% ± 2.4 (n10)     -20.6% ± 5.2 (n10) 
+Any direction                 -24.0% ± 1.8 (n16)     -23.7% ± 1.7 (n16)     -23.8% ± 1.7 (n16)     -23.8% ± 1.7 (n16)     -23.9% ± 1.4 (n16)      -2.5% ± 0.9 (n16)     -25.6% ± 1.4 (n16) 
+Hub maps, shared routes        -8.1% ± 4.0 (n14)      -1.7% ± 1.7 (n14)      -6.7% ± 3.0 (n14)      -5.8% ± 2.8 (n14)      -6.2% ± 3.2 (n14)      -2.6% ± 1.6 (n14)      -7.8% ± 2.8 (n14) 
+East-west lanes                -9.3% ± 1.8 (n16)      -6.6% ± 1.3 (n16)      -9.2% ± 1.7 (n16)      -8.3% ± 1.5 (n16)      -8.7% ± 1.6 (n16)      -6.0% ± 1.9 (n16)      -9.8% ± 1.3 (n16) 
+One depot                      -2.9% ± 1.7 (n12)      -2.3% ± 2.0 (n12)      -3.1% ± 1.8 (n12)      -3.1% ± 1.8 (n12)      -3.0% ± 2.1 (n12)      -1.5% ± 2.1 (n12)      -2.6% ± 2.0 (n12) 
+Fork                           +5.2% ± 4.4 (n 8)      +0.1% ± 1.2 (n 8)      +3.0% ± 2.7 (n 8)      +1.0% ± 2.6 (n 8)      -1.9% ± 2.1 (n 8)      -1.2% ± 1.6 (n 8)     +11.5% ± 5.0 (n 8) 
+Merge                          +2.0% ± 1.6 (n 8)      +1.9% ± 1.6 (n 8)      +1.9% ± 1.4 (n 8)      +1.7% ± 1.4 (n 8)      +2.0% ± 1.8 (n 8)      +0.7% ± 1.3 (n 8)      -0.3% ± 1.1 (n 8) 
+Crossing depots                -0.6% ± 1.2 (n 8)      +0.5% ± 0.6 (n 8)      +0.0% ± 0.3 (n 8)      +0.2% ± 0.4 (n 8)      +0.5% ± 0.7 (n 8)      +0.2% ± 0.3 (n 8)      +1.5% ± 1.3 (n 8) 
+Shallow crossing               -2.8% ± 2.0 (n 6)      +1.4% ± 2.2 (n 6)      -5.0% ± 2.9 (n 6)      -5.1% ± 2.8 (n 6)      -5.6% ± 2.6 (n 6)      -2.0% ± 2.8 (n 6)      +0.5% ± 4.8 (n 6) 
+Whole mix (weighted)          -13.9%                   -11.5%                   -13.5%                   -13.2%                   -13.7%                    -4.7%                   -14.0%               
+
+paired difference to the two-action policy, % of its cost (positive = worse), mean ± SE; * = worse by more than 2 SE
+map type                            mv:mixA:bigger           mv:mixA:align        mv:mixA:keep4_30        mv:mixA:keep3_30  mvnet:models_move_star      gate 30 (old rule)
+Hub maps, own route each       +1.1% ± 1.8             +3.5% ± 3.8             +1.2% ± 2.1             +1.2% ± 2.1             +0.8% ± 2.7            +18.9% ± 5.6 *      
+Any direction                  +2.1% ± 1.0 *           +2.6% ± 1.3 *           +2.4% ± 1.3             +2.4% ± 1.3             +2.5% ± 1.3            +31.8% ± 2.8 *      
+Hub maps, shared routes        -0.8% ± 1.7             +7.5% ± 2.9 *           +1.2% ± 1.2             +2.3% ± 1.2             +1.7% ± 1.5             +6.4% ± 2.3 *      
+East-west lanes                +0.6% ± 1.5             +3.7% ± 1.4 *           +0.8% ± 1.6             +1.8% ± 1.2             +1.3% ± 1.2             +4.2% ± 1.2 *      
+One depot                      -0.2% ± 0.6             +0.4% ± 0.9             -0.4% ± 0.6             -0.4% ± 0.6             -0.3% ± 0.4             +1.2% ± 0.9        
+Fork                           -5.4% ± 2.2             -8.9% ± 4.4             -6.5% ± 4.1             -8.5% ± 3.4            -11.2% ± 3.0            -10.5% ± 3.1        
+Merge                          +2.3% ± 1.6             +2.2% ± 1.6             +2.2% ± 1.4             +2.0% ± 1.4             +2.3% ± 1.7             +0.9% ± 0.7        
+Crossing depots                -2.0% ± 0.9             -0.8% ± 1.4             -1.3% ± 1.2             -1.2% ± 1.2             -0.8% ± 1.4             -1.2% ± 1.2        
+Shallow crossing               -2.7% ± 2.8             +1.8% ± 4.3             -5.1% ± 2.4             -5.1% ± 2.5             -5.6% ± 2.7             -2.0% ± 2.9        
+
+extras (mean per episode): 
+  mv:mixA:bigger           moves   69.6  joins  161.1  leaves  130.8  in swarm 0.71  arrive 1.00  fork: largest swarm [20, 20, 20, 20, 20, 20, 20, 20]  mixed 0.47
+  mv:mixA:align            moves   44.7  joins  115.2  leaves   90.1  in swarm 0.72  arrive 1.00  fork: largest swarm [7, 7, 7, 9, 10, 10, 10, 10]  mixed 0.00
+  mv:mixA:keep4_30         moves   76.2  joins  169.7  leaves  133.7  in swarm 0.71  arrive 1.00  fork: largest swarm [11, 11, 11, 14, 14, 14, 16, 20]  mixed 0.18
+  mv:mixA:keep3_30         moves   76.6  joins  166.5  leaves  131.8  in swarm 0.71  arrive 1.00  fork: largest swarm [10, 10, 11, 11, 11, 14, 14, 20]  mixed 0.18
+  mvnet:models_move_start:best moves   78.6  joins  167.0  leaves  132.5  in swarm 0.71  arrive 1.00  fork: largest swarm [10, 10, 10, 11, 11, 12, 14, 20]  mixed 0.15

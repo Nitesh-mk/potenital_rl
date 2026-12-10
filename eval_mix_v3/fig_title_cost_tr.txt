@@ -1,0 +1,3 @@
+One learned policy across nine map types: 14% lower cost than the heuristic overall
+Ahead where robots travel alone or on lanes, level on most convoy maps, behind on forks. Training on the map mix or on one-depot maps only gives the same result.
+98 new maps, 20 robots, no hold, corrected filter; every rule runs on the same maps with the same noise. Cost = 0.4 × arrival time + position uncertainty.

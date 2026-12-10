@@ -1,0 +1,446 @@
+{
+ "mvnet:models_move_start:best": {
+  "hubs_alone": {
+   "mean": -20.71,
+   "se": 4.3,
+   "n": 10,
+   "vs_two": 0.75,
+   "vs_two_se": 2.69
+  },
+  "any": {
+   "mean": -23.88,
+   "se": 1.38,
+   "n": 16,
+   "vs_two": 2.47,
+   "vs_two_se": 1.28
+  },
+  "hubs_shared": {
+   "mean": -6.2,
+   "se": 3.22,
+   "n": 14,
+   "vs_two": 1.7,
+   "vs_two_se": 1.55
+  },
+  "ew": {
+   "mean": -8.73,
+   "se": 1.56,
+   "n": 16,
+   "vs_two": 1.27,
+   "vs_two_se": 1.21
+  },
+  "conic": {
+   "mean": -2.96,
+   "se": 2.14,
+   "n": 12,
+   "vs_two": -0.34,
+   "vs_two_se": 0.37
+  },
+  "fork": {
+   "mean": -1.87,
+   "se": 2.07,
+   "n": 8,
+   "vs_two": -11.16,
+   "vs_two_se": 3.02
+  },
+  "merge": {
+   "mean": 2.0,
+   "se": 1.77,
+   "n": 8,
+   "vs_two": 2.3,
+   "vs_two_se": 1.72
+  },
+  "cross": {
+   "mean": 0.53,
+   "se": 0.68,
+   "n": 8,
+   "vs_two": -0.82,
+   "vs_two_se": 1.42
+  },
+  "shallow": {
+   "mean": -5.64,
+   "se": 2.64,
+   "n": 6,
+   "vs_two": -5.6,
+   "vs_two_se": 2.7
+  },
+  "whole": -13.66
+ },
+ "mvnet:models_move_A:final": {
+  "hubs_alone": {
+   "mean": -18.33,
+   "se": 4.72,
+   "n": 10,
+   "vs_two": 3.52,
+   "vs_two_se": 2.52
+  },
+  "any": {
+   "mean": -24.09,
+   "se": 1.65,
+   "n": 16,
+   "vs_two": 2.02,
+   "vs_two_se": 0.85
+  },
+  "hubs_shared": {
+   "mean": -6.32,
+   "se": 3.02,
+   "n": 14,
+   "vs_two": 1.69,
+   "vs_two_se": 1.58
+  },
+  "ew": {
+   "mean": -6.49,
+   "se": 1.63,
+   "n": 16,
+   "vs_two": 3.78,
+   "vs_two_se": 1.45
+  },
+  "conic": {
+   "mean": -3.33,
+   "se": 1.96,
+   "n": 12,
+   "vs_two": -0.67,
+   "vs_two_se": 0.66
+  },
+  "fork": {
+   "mean": -1.0,
+   "se": 1.38,
+   "n": 8,
+   "vs_two": -10.24,
+   "vs_two_se": 3.24
+  },
+  "merge": {
+   "mean": -0.09,
+   "se": 1.32,
+   "n": 8,
+   "vs_two": 0.17,
+   "vs_two_se": 0.97
+  },
+  "cross": {
+   "mean": 0.93,
+   "se": 1.0,
+   "n": 8,
+   "vs_two": -0.48,
+   "vs_two_se": 1.0
+  },
+  "shallow": {
+   "mean": -5.66,
+   "se": 3.02,
+   "n": 6,
+   "vs_two": -5.63,
+   "vs_two_se": 2.93
+  },
+  "whole": -12.79
+ },
+ "mvnet:models_move_A:best": {
+  "hubs_alone": {
+   "mean": -19.99,
+   "se": 4.8,
+   "n": 10,
+   "vs_two": 1.17,
+   "vs_two_se": 1.18
+  },
+  "any": {
+   "mean": -24.84,
+   "se": 1.42,
+   "n": 16,
+   "vs_two": 1.08,
+   "vs_two_se": 0.82
+  },
+  "hubs_shared": {
+   "mean": -6.52,
+   "se": 3.15,
+   "n": 14,
+   "vs_two": 1.44,
+   "vs_two_se": 1.81
+  },
+  "ew": {
+   "mean": -4.43,
+   "se": 2.36,
+   "n": 16,
+   "vs_two": 5.97,
+   "vs_two_se": 2.04
+  },
+  "conic": {
+   "mean": -2.49,
+   "se": 1.4,
+   "n": 12,
+   "vs_two": 0.36,
+   "vs_two_se": 1.21
+  },
+  "fork": {
+   "mean": 2.94,
+   "se": 3.25,
+   "n": 8,
+   "vs_two": -7.01,
+   "vs_two_se": 2.91
+  },
+  "merge": {
+   "mean": 4.71,
+   "se": 2.49,
+   "n": 8,
+   "vs_two": 4.93,
+   "vs_two_se": 1.82
+  },
+  "cross": {
+   "mean": 2.86,
+   "se": 1.23,
+   "n": 8,
+   "vs_two": 1.4,
+   "vs_two_se": 0.8
+  },
+  "shallow": {
+   "mean": 3.34,
+   "se": 4.8,
+   "n": 6,
+   "vs_two": 2.93,
+   "vs_two_se": 2.11
+  },
+  "whole": -12.63
+ },
+ "mvnet:models_move_B:final": {
+  "hubs_alone": {
+   "mean": -16.0,
+   "se": 4.2,
+   "n": 10,
+   "vs_two": 6.93,
+   "vs_two_se": 2.44
+  },
+  "any": {
+   "mean": -20.58,
+   "se": 1.75,
+   "n": 16,
+   "vs_two": 6.8,
+   "vs_two_se": 1.47
+  },
+  "hubs_shared": {
+   "mean": -3.93,
+   "se": 3.29,
+   "n": 14,
+   "vs_two": 4.15,
+   "vs_two_se": 1.56
+  },
+  "ew": {
+   "mean": -8.27,
+   "se": 1.38,
+   "n": 16,
+   "vs_two": 1.77,
+   "vs_two_se": 0.88
+  },
+  "conic": {
+   "mean": 4.34,
+   "se": 2.29,
+   "n": 12,
+   "vs_two": 7.22,
+   "vs_two_se": 1.21
+  },
+  "fork": {
+   "mean": -1.9,
+   "se": 1.89,
+   "n": 8,
+   "vs_two": -11.08,
+   "vs_two_se": 3.38
+  },
+  "merge": {
+   "mean": 3.24,
+   "se": 2.42,
+   "n": 8,
+   "vs_two": 3.69,
+   "vs_two_se": 3.28
+  },
+  "cross": {
+   "mean": 1.14,
+   "se": 0.94,
+   "n": 8,
+   "vs_two": -0.21,
+   "vs_two_se": 1.62
+  },
+  "shallow": {
+   "mean": 5.07,
+   "se": 3.4,
+   "n": 6,
+   "vs_two": 5.37,
+   "vs_two_se": 4.85
+  },
+  "whole": -10.6
+ },
+ "mvnet:models_move_B:best": {
+  "hubs_alone": {
+   "mean": -11.89,
+   "se": 4.26,
+   "n": 10,
+   "vs_two": 12.55,
+   "vs_two_se": 3.78
+  },
+  "any": {
+   "mean": -21.46,
+   "se": 1.3,
+   "n": 16,
+   "vs_two": 5.81,
+   "vs_two_se": 1.53
+  },
+  "hubs_shared": {
+   "mean": 2.4,
+   "se": 4.18,
+   "n": 14,
+   "vs_two": 11.04,
+   "vs_two_se": 3.09
+  },
+  "ew": {
+   "mean": -3.71,
+   "se": 2.1,
+   "n": 16,
+   "vs_two": 6.86,
+   "vs_two_se": 1.99
+  },
+  "conic": {
+   "mean": 5.17,
+   "se": 3.06,
+   "n": 12,
+   "vs_two": 8.07,
+   "vs_two_se": 2.45
+  },
+  "fork": {
+   "mean": -0.75,
+   "se": 1.5,
+   "n": 8,
+   "vs_two": -9.78,
+   "vs_two_se": 4.19
+  },
+  "merge": {
+   "mean": 4.87,
+   "se": 2.0,
+   "n": 8,
+   "vs_two": 5.22,
+   "vs_two_se": 2.33
+  },
+  "cross": {
+   "mean": 2.49,
+   "se": 1.67,
+   "n": 8,
+   "vs_two": 1.15,
+   "vs_two_se": 2.39
+  },
+  "shallow": {
+   "mean": 1.43,
+   "se": 1.08,
+   "n": 6,
+   "vs_two": 1.81,
+   "vs_two_se": 3.9
+  },
+  "whole": -7.55
+ },
+ "gate 30 (old rule)": {
+  "hubs_alone": {
+   "mean": -8.08,
+   "se": 2.41,
+   "n": 10,
+   "vs_two": 18.92,
+   "vs_two_se": 5.58
+  },
+  "any": {
+   "mean": -2.46,
+   "se": 0.91,
+   "n": 16,
+   "vs_two": 31.82,
+   "vs_two_se": 2.76
+  },
+  "hubs_shared": {
+   "mean": -2.6,
+   "se": 1.57,
+   "n": 14,
+   "vs_two": 6.38,
+   "vs_two_se": 2.27
+  },
+  "ew": {
+   "mean": -5.98,
+   "se": 1.86,
+   "n": 16,
+   "vs_two": 4.23,
+   "vs_two_se": 1.22
+  },
+  "conic": {
+   "mean": -1.52,
+   "se": 2.13,
+   "n": 12,
+   "vs_two": 1.17,
+   "vs_two_se": 0.91
+  },
+  "fork": {
+   "mean": -1.2,
+   "se": 1.58,
+   "n": 8,
+   "vs_two": -10.46,
+   "vs_two_se": 3.14
+  },
+  "merge": {
+   "mean": 0.66,
+   "se": 1.26,
+   "n": 8,
+   "vs_two": 0.92,
+   "vs_two_se": 0.73
+  },
+  "cross": {
+   "mean": 0.18,
+   "se": 0.3,
+   "n": 8,
+   "vs_two": -1.18,
+   "vs_two_se": 1.2
+  },
+  "shallow": {
+   "mean": -2.01,
+   "se": 2.83,
+   "n": 6,
+   "vs_two": -1.95,
+   "vs_two_se": 2.92
+  },
+  "whole": -4.68
+ },
+ "two actions": {
+  "hubs_alone": {
+   "mean": -20.6,
+   "se": 5.23,
+   "n": 10
+  },
+  "any": {
+   "mean": -25.6,
+   "se": 1.44,
+   "n": 16
+  },
+  "hubs_shared": {
+   "mean": -7.79,
+   "se": 2.78,
+   "n": 14
+  },
+  "ew": {
+   "mean": -9.82,
+   "se": 1.31,
+   "n": 16
+  },
+  "conic": {
+   "mean": -2.64,
+   "se": 2.02,
+   "n": 12
+  },
+  "fork": {
+   "mean": 11.51,
+   "se": 4.96,
+   "n": 8
+  },
+  "merge": {
+   "mean": -0.25,
+   "se": 1.11,
+   "n": 8
+  },
+  "cross": {
+   "mean": 1.48,
+   "se": 1.28,
+   "n": 8
+  },
+  "shallow": {
+   "mean": 0.54,
+   "se": 4.84,
+   "n": 6
+  },
+  "whole": -13.96
+ }
+}

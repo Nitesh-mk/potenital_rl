@@ -303,7 +303,10 @@ def train(
 
     if use_wandb:
         import wandb
-        os.environ["WANDB_API_KEY"] = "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"
+        # The W&B API key comes from the WANDB_API_KEY environment variable (or from `wandb login`).
+        # Never hard-code it: this file is in a public repository.
+        if not os.environ.get("WANDB_API_KEY"):
+            print("  W&B: WANDB_API_KEY is not set; using the key saved by `wandb login`, if any.")
         wandb.init(project=wandb_project, name=run_name,
                    config=dict(env_name=env_name, total_timesteps=total_timesteps,
                                 n_envs=n_envs, lr=learning_rate))

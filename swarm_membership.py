@@ -25,6 +25,17 @@ CD_JOIN = 30
 CD_LEAVE = 30
 CD_ARRIVE = 50
 ARRIVE_RADIUS = 10.0
+# --no-hold (2026-11-17): no 30 s cooldown after a join, merge or leave, so
+# the decision rule (policy or heuristic) is applied every step. The arrival
+# release cooldown is kept. Set by train_hybrid_v2 before any env is created.
+NO_HOLD = False
+# --fix-swarm-labels (2026-11-17): solo robots used their own index as group
+# label, which collides with swarm ids 0..N-1. With the fix they use -(i+1).
+FIX_LABELS = False
+
+
+def _solo_label(i):
+    return -(i + 1) if FIX_LABELS else i
 
 
 def _unit(v):
@@ -44,6 +55,8 @@ def manage_swarms(positions, goals, swarm_ids, cooldowns, R_sense,
     route, or every member trivially aligns with its own swarm.
     """
     rl = force_solo is not None
+    if NO_HOLD:
+        cd_join = cd_leave = 0      # arrival release (cd_arrive) kept
 
     n = len(positions)
     positions = [np.asarray(p, dtype=float) for p in positions]
@@ -54,7 +67,7 @@ def manage_swarms(positions, goals, swarm_ids, cooldowns, R_sense,
 
     # Solo robots are labelled with their own index, so a solo robot is just a
     # group of one and joining it needs no special case.
-    sid = [i if swarm_ids[i] is None else int(swarm_ids[i]) for i in range(n)]
+    sid = [_solo_label(i) if swarm_ids[i] is None else int(swarm_ids[i]) for i in range(n)]
 
     g = {}
     for i in range(n):
@@ -66,9 +79,10 @@ def manage_swarms(positions, goals, swarm_ids, cooldowns, R_sense,
         g[old] = [m for m in g[old] if m != i]
         if g[old]:
             mg[old] = np.mean([goals[m] for m in g[old]], axis=0)
-        sid[i] = i
-        g[i] = [i]
-        mg[i] = goals[i].copy()
+        lab = _solo_label(i)
+        sid[i] = lab
+        g[lab] = [i]
+        mg[lab] = goals[i].copy()
 
     for i in range(n):
         if cooldowns[i] > 0:

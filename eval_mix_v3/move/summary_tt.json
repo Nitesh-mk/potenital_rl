@@ -1,0 +1,62 @@
+{
+ "fork|gate:mixA:30|nogate:mixA": {
+  "n": 1,
+  "identical": 1,
+  "acted": 0,
+  "d_own_all": 0.0,
+  "d_own_all_se": null,
+  "d_own_acted": null,
+  "d_own_acted_se": null,
+  "d_oth_acted": null,
+  "worse_share_acted": null,
+  "maps": [
+   2141
+  ],
+  "base_own": 146.2
+ },
+ "fork|mv:mixA:keep3_30|hop:0": {
+  "n": 1,
+  "identical": 0,
+  "acted": 1,
+  "d_own_all": 0.45,
+  "d_own_all_se": null,
+  "d_own_acted": 0.45,
+  "d_own_acted_se": null,
+  "d_oth_acted": 0.13,
+  "worse_share_acted": 1.0,
+  "maps": [
+   2141
+  ],
+  "base_own": 144.6
+ },
+ "fork|mv:mixA:keep3_30|hop:20": {
+  "n": 1,
+  "identical": 0,
+  "acted": 1,
+  "d_own_all": 4.55,
+  "d_own_all_se": null,
+  "d_own_acted": 4.55,
+  "d_own_acted_se": null,
+  "d_oth_acted": 0.31,
+  "worse_share_acted": 1.0,
+  "maps": [
+   2141
+  ],
+  "base_own": 144.6
+ },
+ "fork|mv:mixA:keep3_30|rank:bigger": {
+  "n": 2,
+  "identical": 0,
+  "acted": 2,
+  "d_own_all": -0.88,
+  "d_own_all_se": 1.75,
+  "d_own_acted": -0.88,
+  "d_own_acted_se": 1.75,
+  "d_oth_acted": 0.4,
+  "worse_share_acted": 0.5,
+  "maps": [
+   2141
+  ],
+  "base_own": 157.1
+ }
+}

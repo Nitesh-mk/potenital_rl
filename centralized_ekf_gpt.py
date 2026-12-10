@@ -25,6 +25,15 @@ J = skew2()
 # the step is divided by k = exp(-sigma_phi^2/2) and Q uses the exact second
 # moments of the rescaled step. False reproduces v1-v20 exactly.
 CONSISTENT_EKF = False
+# Cross-covariance tracking (2026-11-16). Stacking a joining robot (or the
+# pieces of a split, or the halves of a merge) with zero cross-covariance
+# treats already-correlated errors as independent: relative measurements are
+# counted again and P shrinks more than the true error. With XCOV_EKF the
+# simulator keeps the exact cross-covariance between every pair of robots'
+# estimate errors -- each update multiplies the updated robots' rows by I - KH,
+# as in decentralized cross-covariance tracking -- and every swarm filter
+# starts from the true joint covariance of its members. Position-only filter.
+XCOV_EKF = False
 
 
 def rb_to_xy(r_m, b_m, sigma_b):
@@ -189,7 +198,9 @@ class CentralizedSwarmEKF:
         A = self.P_cl @ H.T                  # (2M, 2)
         K = np.linalg.solve(S, A.T).T        # (2M, 2)
         self.x_cl = self.x_cl + K @ y
-        self.P_cl = (np.eye(M2) - K @ H) @ self.P_cl
+        IKH = np.eye(M2) - K @ H
+        self.P_cl = IKH @ self.P_cl
+        self.last_A = IKH if getattr(self, 'last_A', None) is None else IKH @ self.last_A
 
     def ekf_update(self, p_true, phi_meas_arr, landmarks,
                    sense_rr, sense_lm,
@@ -203,6 +214,7 @@ class CentralizedSwarmEKF:
                 same-observer heading cross-correlations in R). If False,
                 use the joint batch update (original paper-style).
         """
+        self.last_A = None          # I - KH of this update (None: no measurement)
         if sequential:
             return self._ekf_update_sequential(
                 p_true, phi_meas_arr, landmarks,
@@ -372,7 +384,9 @@ class CentralizedSwarmEKF:
             K = np.linalg.solve(S, A.T).T
             self.x_cl = self.x_cl + K @ y
             In = np.eye(2*M)
-            self.P_cl = (In - K @ H) @ self.P_cl
+            IKH = In - K @ H
+            self.P_cl = IKH @ self.P_cl
+            self.last_A = IKH
         return m
 
 

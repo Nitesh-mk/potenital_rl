@@ -225,8 +225,10 @@ def train_curriculum(
     # ---- W&B -----------------------------------------------------------------
     if use_wandb:
         import wandb
-        new_api_key = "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"
-        os.environ["WANDB_API_KEY"] = new_api_key
+        # The W&B API key comes from the WANDB_API_KEY environment variable (or from `wandb login`).
+        # Never hard-code it: this file is in a public repository.
+        if not os.environ.get("WANDB_API_KEY"):
+            print("  W&B: WANDB_API_KEY is not set; using the key saved by `wandb login`, if any.")
         os.environ.pop("WANDB_MODE", None)
         wandb.init(
             project=wandb_project,

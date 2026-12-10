@@ -1,0 +1,19 @@
+{
+ "fork|gate:mixA:30|nogate:mixA": {
+  "n": 60,
+  "identical": 53,
+  "acted": 7,
+  "d_own_all": 0.1,
+  "d_own_all_se": 0.06,
+  "d_own_acted": 0.84,
+  "d_own_acted_se": 0.44,
+  "d_oth_acted": 0.24,
+  "worse_share_acted": 0.71,
+  "maps": [
+   2027,
+   2141,
+   2180
+  ],
+  "base_own": 156.4
+ }
+}

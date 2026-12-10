@@ -43,6 +43,7 @@ flip force_solo every timestep and thrash join/leave events.
 
 import numpy as np
 import gymnasium as gym
+import designed_maps as _dm   # hub / convoy / named designed maps (2026-11-18)
 from gymnasium import spaces
 from pettingzoo import ParallelEnv
 from typing import Optional, Dict, Any, List, Tuple
@@ -63,6 +64,13 @@ V3_NAMES = ("log_unc", "goal_dist_km", "goal_align", "nbr_align", "goal_vs_nbr",
             "route_max_gap", "route_n_lm")
 CRITIC_OWN_DIM = V3_DIM + 3
 CRITIC_OTHER_DIM = 13
+# 2026-11-18 "v3k9": the 9 of the 16 v3 inputs kept after the input study of the mixed-map
+# policies (project note claude/actor_input_importance_mix_v3.md). Removed: own uncertainty,
+# distance to goal, heading toward goal, time in swarm, arrived, swarm size, landmarks left on
+# route. Only the ACTOR changes; the critic still gets all 16 (critic_obs).
+V3K9_NAMES = ("nbr_align", "goal_vs_nbr", "in_swarm", "swarm_mean_align", "n_nbrs",
+              "progress", "swarm_head_vs_goal", "route_first_lm", "route_max_gap")
+V3K9_IDX = tuple(V3_NAMES.index(_n) for _n in V3K9_NAMES)
 
 
 def _separated_ys(rng, n: int, y_lim: float = 520.0, min_gap: float = 180.0) -> List[float]:
@@ -366,9 +374,55 @@ def make_random_encounter_layout(rng, n: int = 12, landmark_spacing: float = 320
 MIXED_SUBS = ("random_encounter", "random_100", "flows")
 MIXED_P = (0.35, 0.35, 0.30)
 
+# Map mixtures for layout_mode="mixed" (2026-11-13). "v1" is the mix_A/mix_B
+# mixture above and reproduces it exactly. "v2" keeps the map families where
+# swarming clearly beats flying solo and the best join/stay gate differs
+# between families (map scan, claude/map_selection_for_retraining.md).
+# Each entry: (layout, weight, arena-scale range, landmark-spacing range [m],
+# horizon per unit arena scale, reward scale). The reward scale multiplies the
+# phys reward of that family's episodes so that every family contributes a
+# similar return magnitude (long sparse flows trips would otherwise dominate
+# the policy gradient); it does not change the best action within an episode.
+# Set by train_hybrid_v2 --map-mix before any env is created.
+MIX_NAME = "v1"
+MIX_SPECS = {
+    "v2": (
+        # sparse east-west crossings: the strict gate is right at 800 m, a looser one wins at 1200 m
+        ("random_encounter", 0.35, (1.0, 1.0), (800.0, 1200.0), 700, 1.0),
+        # big flows maps with sparse landmarks: long shared routes (reward scaled to E-W magnitude)
+        ("flows",            0.35, (1.2, 1.5), (900.0, 1300.0), 1100, 0.18),
+        # one depot, cone of landmarks: looser gate wins at ~600 m, the strict one at 1000 m
+        ("conic",            0.30, (1.0, 1.0), (500.0, 1000.0), 700, 1.0),
+    ),
+    # "v3" (2026-11-18): designed maps for one policy that has to handle both situations.
+    # Robots travelling alone and crossing others (hub maps, any direction, east-west lanes):
+    # brief exchanges with robots going elsewhere pay, and the alignment heuristic refuses them.
+    # Convoys from depots (one depot, fork, merge, crossing depots): the heuristic is already right.
+    # See claude/map_design_for_rl_advantage.md. Horizon 700 s everywhere (990 * 0.7071 = 700).
+    "v3": (
+        ("hubs",             0.40, (1.0, 1.0), (700.0, 1200.0), 700, 1.0),
+        ("random_100",       0.20, (0.7071, 0.7071), (700.0, 1200.0), 990, 1.0),
+        ("random_encounter", 0.15, (1.0, 1.0), (800.0, 1200.0), 700, 1.0),
+        ("conic",            0.10, (1.0, 1.0), (500.0, 1000.0), 700, 1.0),
+        ("depots",           0.15, (1.0, 1.0), (700.0, 1200.0), 700, 1.0),
+    ),
+}
+
+
+def _mixed_params_spec(seed, spec):
+    r = np.random.default_rng(int(seed) + 104729)
+    w = np.array([e[1] for e in spec], float)
+    sub, _, (s0, s1), (l0, l1), h0, rscale = spec[int(r.choice(len(spec), p=w / w.sum()))]
+    S = float(r.uniform(s0, s1)) if s1 > s0 else float(s0)
+    sp = float(r.uniform(l0, l1)) if l1 > l0 else float(l0)
+    return dict(sub=sub, arena_scale=S, landmark_spacing=sp, max_steps=int(round(h0 * S)),
+                reward_scale=float(rscale))
+
 
 def mixed_episode_params(seed):
     """Map type, arena scale, landmark spacing and horizon for one episode."""
+    if MIX_NAME != "v1":
+        return _mixed_params_spec(seed, MIX_SPECS[MIX_NAME])
     r = np.random.default_rng(int(seed) + 104729)
     sub = MIXED_SUBS[int(r.choice(len(MIXED_SUBS), p=MIXED_P))]
     if sub == "flows":            # long shared routes, 1.5-4.5 km trips
@@ -857,7 +911,8 @@ class SwarmParallelEnv(ParallelEnv):
             # swarm_mean_align, frames_in_swarm_norm, n_neighbors_norm, progress)
             self._obs_space = spaces.Box(
                 low=-1.0, high=3.0,
-                shape=(V3_DIM if str(actor_vec) == "v3" else 12,),
+                shape=(V3_DIM if str(actor_vec) == "v3"
+                       else (len(V3K9_IDX) if str(actor_vec) == "v3k9" else 12),),
                 dtype=np.float32,
             )
             state_dim = n_robots * 12
@@ -928,7 +983,8 @@ class SwarmParallelEnv(ParallelEnv):
     def reset(self, seed: Optional[int] = None, options: Optional[Dict[str, Any]] = None):
         effective_seed = seed if seed is not None else self._seed
         layout_resample = self.domain_randomize or self.layout_mode in (
-            "jitter", "random", "spread", "mix", "conic", "conic_nolm", "random_encounter", "random_100", "random_100_nolm", "flows", "mixed")
+            "jitter", "random", "spread", "mix", "conic", "conic_nolm", "random_encounter", "random_100", "random_100_nolm", "flows", "mixed") \
+            or _dm.is_designed(self.layout_mode)
         if effective_seed is None or layout_resample or self.resample_seed:
             # Fresh pose (and optionally layout) each episode
             if seed is None:
@@ -983,6 +1039,7 @@ class SwarmParallelEnv(ParallelEnv):
             self.landmark_spacing = float(np.random.default_rng(int(seed) + 7919).uniform(lo, hi))
         self.episode_landmark_spacing = float(self.landmark_spacing)
 
+        self.episode_reward_scale = 1.0
         mode = self.layout_mode
         if mode == "mixed":
             # One episode = one map type, drawn from the seed (deterministic,
@@ -993,9 +1050,15 @@ class SwarmParallelEnv(ParallelEnv):
             self.arena_scale = mp["arena_scale"]
             self.max_steps = mp["max_steps"]
             self.episode_landmark_spacing = float(self.landmark_spacing)
+            self.episode_reward_scale = float(mp.get("reward_scale", 1.0))
         self.episode_layout = mode
-        if mode in ("jitter", "random", "spread", "mix", "conic", "conic_nolm", "random_encounter", "random_100", "random_100_nolm", "flows"):
-            if mode in ("conic", "conic_nolm"):
+        if mode in ("jitter", "random", "spread", "mix", "conic", "conic_nolm", "random_encounter", "random_100", "random_100_nolm", "flows") \
+                or _dm.is_designed(mode):
+            if _dm.is_designed(mode):      # "hubs", "depots" or "scen:NAME|LANDMARKS"
+                regions, lms = _dm.make_layout_for_mode(
+                    mode, rng, n=self.n_robots, landmark_spacing=self.landmark_spacing)
+                self.encounter_regions = regions
+            elif mode in ("conic", "conic_nolm"):
                 regions, lms = make_conic_layout(
                     rng, n=self.n_robots, landmark_spacing=self.landmark_spacing,
                     no_landmarks=(mode == "conic_nolm"))
@@ -1512,6 +1575,8 @@ class SwarmParallelEnv(ParallelEnv):
             return {"image": img, "vec": self._get_vec_obs(robot_idx)}
         if self.actor_vec == "v3":
             return self._get_vec_obs_v3(robot_idx)
+        if self.actor_vec == "v3k9":      # 9 of the 16 v3 inputs: same values, same order
+            return self._get_vec_obs_v3(robot_idx)[list(V3K9_IDX)]
         return self._get_vec_obs(robot_idx)
 
     # ------------------------------------------------------------------
@@ -1724,6 +1789,8 @@ class SwarmParallelEnv(ParallelEnv):
         r_time = -self.c_time * dt
         r_cov = -self.c_cov * trace_P * dt
         r_switch = -self.c_switch if self._switched_mode[robot_idx] else 0.0
+        k = float(getattr(self, "episode_reward_scale", 1.0))   # 1.0 except --map-mix v2
+        r_time, r_cov, r_switch = k * r_time, k * r_cov, k * r_switch
         raw = r_time + r_cov + r_switch
         parts = dict(zero, r_time=r_time, r_cov=r_cov, r_switch=r_switch, raw_unclipped=raw)
         return float(raw), parts
@@ -1759,6 +1826,17 @@ class SwarmParallelEnv(ParallelEnv):
             return self._reward_evalmatch(robot_idx, at_goal, prev_d, curr_dist)
         if self.reward_mode == "phys":
             return self._reward_phys(robot_idx, at_goal, trace_P)
+        if self.reward_mode == "phys_true":
+            # Privileged, training-only: true squared position error instead of
+            # tr(P). The swarm filter is overconfident after splits, merges and
+            # re-joins (zero cross-covariance), so tr(P) rewards re-stacking.
+            sid = self.sim.swarm_ids[robot_idx]
+            if sid is not None and sid in self.sim.swarms and "ekf" in self.sim.swarms[sid]:
+                p_hat = self.sim.swarms[sid]["ekf"].get_pos(robot_idx)
+            else:
+                p_hat = self.sim.x_hat[robot_idx]
+            e = np.asarray(p_hat, float)[:2] - np.asarray(self.sim.x_true[robot_idx], float)
+            return self._reward_phys(robot_idx, at_goal, float(e @ e))
 
         cov_norm = float(np.clip(trace_P / self.max_uncertainty, 0.0, 1.0))
         cov_multiplier = float(np.exp(-12.0 * cov_norm))

@@ -75,7 +75,7 @@ def manage_info(positions, goals, swarm_ids, cooldowns, R_sense, R, ctx,
     final_goals = goals
     cooldowns = list(cooldowns)
     sig, gap = ctx["sig"], ctx["gap"]
-    sid = [i if swarm_ids[i] is None else int(swarm_ids[i]) for i in range(n)]
+    sid = [SMB._solo_label(i) if swarm_ids[i] is None else int(swarm_ids[i]) for i in range(n)]
     g = {}
     for i in range(n):
         g.setdefault(sid[i], []).append(i)
@@ -92,7 +92,7 @@ def manage_info(positions, goals, swarm_ids, cooldowns, R_sense, R, ctx,
         g[old] = [m for m in g[old] if m != i]
         if g[old]:
             mg[old] = np.mean([goals[m] for m in g[old]], axis=0)
-        sid[i] = i; g[i] = [i]; mg[i] = goals[i].copy()
+        lab = SMB._solo_label(i); sid[i] = lab; g[lab] = [i]; mg[lab] = goals[i].copy()
 
     for i in range(n):
         if cooldowns[i] > 0:

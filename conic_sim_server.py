@@ -52,6 +52,7 @@ KNOWN = (
     "w_max_agile", "substeps", "sigma_omega_deg", "use_tez", "r_safe", "mu",
     "eps_A_deg", "max_steps", "model", "seed", "noise_seed",
     "map", "consistent_ekf", "flows_n", "flows_spacing", "flows_scale",
+    "pose_ekf",
 )
 
 # "Any-direction" map (2026-10-20): the random_100 layout from scale_eval.py
@@ -103,6 +104,8 @@ def _default_params():
         # Fixed EKF (centralized_ekf_gpt.CONSISTENT_EKF). Off = the filter
         # v1-v20 were trained on; rrf_* policies were trained with it on.
         consistent_ekf=False,
+        # (x, y, theta) pose EKF (pose_ekf.py); overrides the position filter.
+        pose_ekf=False,
     )
 
 
@@ -168,6 +171,7 @@ def _snapshot(sim):
         controller=_state["controller"],
         map=str((_state.get("params") or {}).get("map", "depot")),
         consistent_ekf=bool((_state.get("params") or {}).get("consistent_ekf", False)),
+        pose_ekf=bool((_state.get("params") or {}).get("pose_ekf", False)),
     )
 
 
@@ -221,6 +225,8 @@ def reset_sim(cfg: dict):
     generated = map_mode in GENERATED_MAPS
     import centralized_ekf_gpt as _ekf
     _ekf.CONSISTENT_EKF = bool(p.get("consistent_ekf", False))
+    import pose_ekf as _pose_mod
+    _pose_mod.POSE_EKF = bool(p.get("pose_ekf", False))
     threats = [np.asarray(t, dtype=float) for t in cfg.get("threats", [])]
 
     _apply_pg_module_params(p, controller)
